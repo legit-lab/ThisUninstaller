@@ -1,0 +1,29 @@
+# Winget manifest template — submit to https://github.com/microsoft/winget-pkgs
+# after publishing your first public GitHub Release.
+PackageIdentifier: LegitLab.ThisUninstaller
+PackageVersion: 0.1.0
+PackageLocale: en-US
+Publisher: Legit Lab
+PublisherUrl: https://github.com/legit-lab/ThisUninstaller
+PackageName: ThisUninstaller
+PackageUrl: https://github.com/legit-lab/ThisUninstaller
+License: GPL-3.0-or-later
+LicenseUrl: https://github.com/legit-lab/ThisUninstaller/blob/main/LICENSE
+ShortDescription: Fast, surgical, open-source Windows uninstaller written in Rust.
+Tags:
+  - uninstaller
+  - cleanup
+  - registry
+  - windows
+  - rust
+Installers:
+  - Architecture: x64
+    InstallerType: portable
+    InstallerUrl: https://github.com/legit-lab/ThisUninstaller/releases/download/v0.1.0/ThisUninstaller-v0.1.0-windows-x64-portable.zip
+    InstallerSha256: REPLACE_WITH_SHA256_FROM_RELEASE
+    NestedInstallerType: portable
+    NestedInstallerFiles:
+      - RelativeFilePath: ThisUninstaller.exe
+        PortableCommandAlias: thisuninstaller
+ManifestType: singleton
+ManifestVersion: 1.6.0

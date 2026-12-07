@@ -1,0 +1,12 @@
+/target
+/dist
+/packaging/msix/
+**/*.rs.bk
+*.pdb
+*.log
+*.msix
+*.msixbundle
+*.appx
+*.cer
+*.pfx
+*.pvk
