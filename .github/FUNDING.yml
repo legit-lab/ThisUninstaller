@@ -1,0 +1,6 @@
+# GitHub Sponsor button configuration
+# Once your Microsoft Store listing is live, add its URL under `custom:` below
+# so visitors clicking "Sponsor" can also support via the Microsoft Store edition.
+
+github: [legit-lab]
+# custom: ["https://apps.microsoft.com/detail/<YOUR_STORE_ID>"]

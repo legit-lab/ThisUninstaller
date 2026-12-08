@@ -20,7 +20,7 @@ Installers:
   - Architecture: x64
     InstallerType: portable
     InstallerUrl: https://github.com/legit-lab/ThisUninstaller/releases/download/v0.1.0/ThisUninstaller-v0.1.0-windows-x64-portable.zip
-    InstallerSha256: REPLACE_WITH_SHA256_FROM_RELEASE
+    InstallerSha256: 8EA8FEA2D711972BBFD91E8DA2DBC87F9C81057E6E2EAE7BB9079BC8E505C486
     NestedInstallerType: portable
     NestedInstallerFiles:
       - RelativeFilePath: ThisUninstaller.exe
