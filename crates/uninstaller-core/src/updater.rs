@@ -252,13 +252,14 @@ pub fn check_for_updates(current_version: &str) -> CoreResult<UpdateCheckOutcome
         });
     }
 
+    let asset_name = update_binary_name();
     let binary_url = dto
         .assets
         .iter()
-        .find(|a| a.name.eq_ignore_ascii_case("ThisUninstaller.exe"))
+        .find(|a| a.name.eq_ignore_ascii_case(asset_name))
         .map(|a| a.browser_download_url.clone())
         .ok_or_else(|| {
-            CoreError::Update("Release does not contain a ThisUninstaller.exe asset.".into())
+            CoreError::Update(format!("Release does not contain the {asset_name} asset."))
         })?;
 
     if !validate_trusted_github_url(&binary_url) {
@@ -289,6 +290,16 @@ pub fn check_for_updates(current_version: &str) -> CoreResult<UpdateCheckOutcome
         sha256sums_url,
         published_at: dto.published_at,
     }))
+}
+
+fn update_binary_name() -> &'static str {
+    if cfg!(target_arch = "aarch64") {
+        "ThisUninstaller-arm64.exe"
+    } else if cfg!(target_arch = "x86") {
+        "ThisUninstaller-x86.exe"
+    } else {
+        "ThisUninstaller.exe"
+    }
 }
 
 fn updates_staging_dir() -> PathBuf {
@@ -337,12 +348,10 @@ pub fn download_verify_and_apply_update(release: &ReleaseInfo) -> CoreResult<()>
         .read_to_string(&mut sums_text)
         .map_err(|e| CoreError::Update(format!("Failed reading SHA256SUMS.txt: {e}")))?;
 
-    let expected_hash =
-        parse_sha256sums_for_file(&sums_text, "ThisUninstaller.exe").ok_or_else(|| {
-            CoreError::Update(
-                "SHA256SUMS.txt does not contain a valid digest for ThisUninstaller.exe.".into(),
-            )
-        })?;
+    let asset_name = update_binary_name();
+    let expected_hash = parse_sha256sums_for_file(&sums_text, asset_name).ok_or_else(|| {
+        CoreError::Update(format!("SHA256SUMS.txt does not contain a valid digest for {asset_name}."))
+    })?;
 
     // 2. Download binary to staging file while computing SHA-256
     let stage_dir = updates_staging_dir();

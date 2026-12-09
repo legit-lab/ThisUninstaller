@@ -80,7 +80,7 @@
 ## Download &amp; Install
 
 ### Portable Release (Free &amp; Open Source)
-Download the latest single-file `ThisUninstaller.exe` (or portable `.zip` + `SHA256SUMS.txt`) from [GitHub Releases](https://github.com/legit-lab/ThisUninstaller/releases). No installation required — run directly from any folder or USB drive.
+Download `ThisUninstaller.exe` for x64, `ThisUninstaller-x86.exe` for 32-bit Windows 10, or `ThisUninstaller-arm64.exe` for Windows on ARM from [GitHub Releases](https://github.com/legit-lab/ThisUninstaller/releases). The x64 build is also available as a ZIP. Use `SHA256SUMS.txt` to verify the download. Run the portable executable directly from any folder or USB drive.
 
 ### Microsoft Store (Supporter &amp; Auto-Update Edition)
 An official Microsoft-signed, auto-updating edition is distributed through the Microsoft Store to eliminate Windows SmartScreen warnings and support ongoing open-source development.
