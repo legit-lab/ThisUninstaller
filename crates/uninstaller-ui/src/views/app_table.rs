@@ -1,4 +1,5 @@
 use crate::theme::Palette;
+use crate::language::text as tr;
 use crate::views::{SortColumn, UiAction};
 use egui::{
     Align2, CornerRadius, FontId, Pos2, Rect, ScrollArea, Sense, Stroke, TextureHandle, Ui, Vec2,
@@ -14,6 +15,8 @@ pub struct AppTableProps<'a> {
     pub selected_ids: &'a HashSet<AppId>,
     pub sort_col: SortColumn,
     pub sort_asc: bool,
+    pub column_offsets: &'a [f32; 5],
+    pub recent_ids: &'a HashSet<AppId>,
     pub icons: &'a HashMap<AppId, TextureHandle>,
 }
 
@@ -27,7 +30,7 @@ struct ColumnLayout {
 }
 
 impl ColumnLayout {
-    fn compute(left: f32, total_width: f32) -> Self {
+    fn compute(left: f32, total_width: f32, offsets: &[f32; 5]) -> Self {
         let installed_w = 86.0;
         let size_w = 84.0;
         let source_w = 60.0;
@@ -36,13 +39,18 @@ impl ColumnLayout {
         let fixed = publisher_w + version_w + source_w + size_w + installed_w;
         let name_w = (total_width - fixed).max(170.0);
 
-        let x0 = left;
-        let x1 = x0 + name_w;
-        let x2 = x1 + publisher_w;
-        let x3 = x2 + version_w;
-        let x4 = x3 + source_w;
-        let x5 = x4 + size_w;
-        let x6 = x5 + installed_w;
+        let mut widths = [name_w, publisher_w, version_w, source_w, size_w, installed_w];
+        let minimums = [135.0, 72.0, 58.0, 54.0, 58.0, 70.0];
+        for (index, offset) in offsets.iter().enumerate() {
+            let shift = offset.clamp(minimums[index] - widths[index], widths[index + 1] - minimums[index + 1]);
+            widths[index] += shift;
+            widths[index + 1] -= shift;
+        }
+        let mut edges = [left; 7];
+        for (index, width) in widths.into_iter().enumerate() {
+            edges[index + 1] = edges[index] + width;
+        }
+        let [x0, x1, x2, x3, x4, x5, x6] = edges;
 
         Self {
             name: (x0, x1),
@@ -66,7 +74,7 @@ pub fn render_app_table(ui: &mut Ui, props: AppTableProps<'_>, palette: &Palette
     // 1. Pinned Header Bar
     let (header_rect, _) =
         ui.allocate_exact_size(Vec2::new(total_width, HEADER_HEIGHT), Sense::hover());
-    let layout = ColumnLayout::compute(header_rect.left(), header_rect.width());
+    let layout = ColumnLayout::compute(header_rect.left(), header_rect.width(), props.column_offsets);
 
     let painter = ui.painter();
     painter.rect_filled(header_rect, CornerRadius::ZERO, palette.bg_header);
@@ -83,26 +91,40 @@ pub fn render_app_table(ui: &mut Ui, props: AppTableProps<'_>, palette: &Palette
     }
 
     let header_specs = [
-        ("Program Name", layout.name, SortColumn::Name, HeaderAlign::Left),
-        ("Publisher", layout.publisher, SortColumn::Publisher, HeaderAlign::Left),
-        ("Version", layout.version, SortColumn::Version, HeaderAlign::Left),
-        ("Type", layout.source, SortColumn::Source, HeaderAlign::Center),
-        ("Size", layout.size, SortColumn::Size, HeaderAlign::Right),
-        ("Installed", layout.installed, SortColumn::InstallDate, HeaderAlign::Right),
+        (tr("Program Name", "Program adı"), layout.name, SortColumn::Name, HeaderAlign::Left),
+        (tr("Publisher", "Yayıncı"), layout.publisher, SortColumn::Publisher, HeaderAlign::Left),
+        (tr("Version", "Sürüm"), layout.version, SortColumn::Version, HeaderAlign::Left),
+        (tr("Type", "Tür"), layout.source, SortColumn::Source, HeaderAlign::Center),
+        (tr("Size", "Boyut"), layout.size, SortColumn::Size, HeaderAlign::Right),
+        (tr("Installed", "Kurulum tarihi"), layout.installed, SortColumn::InstallDate, HeaderAlign::Right),
     ];
 
-    for (title, (x0, x1), col, align_mode) in header_specs {
+    for (index, (title, (x0, x1), col, align_mode)) in header_specs.into_iter().enumerate() {
         let cell_rect = Rect::from_min_max(
             Pos2::new(x0, header_rect.top()),
             Pos2::new(x1, header_rect.bottom()),
         );
-        let resp = ui.interact(cell_rect, ui.id().with(("hdr", title)), Sense::click());
+        let resp = ui.interact(cell_rect, ui.id().with(("hdr", index)), Sense::click());
         if resp.hovered() {
             ui.painter()
                 .rect_filled(cell_rect, CornerRadius::ZERO, palette.bg_row_hover);
         }
         if resp.clicked() {
             actions.push(UiAction::ToggleSort(col));
+        }
+        resp.context_menu(|ui| {
+            if ui.button(tr("Reset columns", "Sütunları sıfırla")).clicked() {
+                actions.push(UiAction::ResetColumns);
+                ui.close_menu();
+            }
+        });
+        if index < props.column_offsets.len() {
+            let grip = Rect::from_center_size(Pos2::new(x1, header_rect.center().y), Vec2::new(8.0, HEADER_HEIGHT));
+            let drag = ui.interact(grip, ui.id().with(("resize-col", index)), Sense::drag())
+                .on_hover_and_drag_cursor(egui::CursorIcon::ResizeHorizontal);
+            if drag.dragged() {
+                actions.push(UiAction::ResizeColumn { index, delta: drag.drag_delta().x });
+            }
         }
 
         let active = props.sort_col == col;
@@ -131,7 +153,7 @@ pub fn render_app_table(ui: &mut Ui, props: AppTableProps<'_>, palette: &Palette
         ui.add_space(44.0);
         ui.vertical_centered(|ui| {
             ui.label(
-                egui::RichText::new("No matching programs found")
+                egui::RichText::new(tr("No matching programs found", "Eşleşen program bulunamadı"))
                     .size(12.5)
                     .color(palette.text_muted),
             );
@@ -156,7 +178,7 @@ pub fn render_app_table(ui: &mut Ui, props: AppTableProps<'_>, palette: &Palette
 
                     let (row_rect, resp) =
                         ui.allocate_exact_size(Vec2::new(row_w, ROW_HEIGHT), Sense::click());
-                    let cols = ColumnLayout::compute(row_rect.left(), row_rect.width());
+                    let cols = ColumnLayout::compute(row_rect.left(), row_rect.width(), props.column_offsets);
 
                     let row_bg = if is_selected {
                         palette.bg_row_selected
@@ -220,6 +242,8 @@ pub fn render_app_table(ui: &mut Ui, props: AppTableProps<'_>, palette: &Palette
                     );
                     let name_color = if app.is_system_component {
                         palette.text_muted
+                    } else if props.recent_ids.contains(&app.id) {
+                        palette.warning
                     } else {
                         palette.text_primary
                     };
@@ -354,7 +378,8 @@ pub fn render_app_table(ui: &mut Ui, props: AppTableProps<'_>, palette: &Palette
                         if props.selected_ids.len() >= 2 && is_selected {
                             if ui
                                 .button(format!(
-                                    "Batch Uninstall ({} selected)...",
+                                    "{} ({})…",
+                                    tr("Batch Uninstall", "Toplu kaldır"),
                                     props.selected_ids.len()
                                 ))
                                 .clicked()
@@ -362,9 +387,18 @@ pub fn render_app_table(ui: &mut Ui, props: AppTableProps<'_>, palette: &Palette
                                 actions.push(UiAction::BatchUninstall { quiet: true });
                                 ui.close_menu();
                             }
+                            if ui.button(tr("Batch Force Removal", "Toplu zorla kaldır")).clicked() {
+                                actions.push(UiAction::BatchForceRemove);
+                                ui.close_menu();
+                            }
+                            if props.apps.iter().filter(|app| props.selected_ids.contains(&app.id) && app.registry_key_path.is_some()).count() > 1
+                                && ui.button(tr("Batch Remove Entries", "Liste kayıtlarını topluca kaldır")).clicked() {
+                                actions.push(UiAction::BatchRemoveEntries);
+                                ui.close_menu();
+                            }
                             ui.separator();
                         }
-                        if ui.button("Uninstall...").clicked() {
+                        if ui.button(tr("Uninstall...", "Kaldır...")).clicked() {
                             actions.push(UiAction::Uninstall {
                                 id: app.id.clone(),
                                 quiet: false,
@@ -372,7 +406,7 @@ pub fn render_app_table(ui: &mut Ui, props: AppTableProps<'_>, palette: &Palette
                             ui.close_menu();
                         }
                         if app.quiet_uninstall_string.is_some()
-                            && ui.button("Quiet Uninstall").clicked()
+                            && ui.button(tr("Quiet Uninstall", "Sessiz kaldır")).clicked()
                         {
                             actions.push(UiAction::Uninstall {
                                 id: app.id.clone(),
@@ -389,46 +423,57 @@ pub fn render_app_table(ui: &mut Ui, props: AppTableProps<'_>, palette: &Palette
                                 ui.close_menu();
                             }
                         }
-                        if app.modify_path.is_some() && ui.button("Modify / Repair...").clicked() {
+                        if app.modify_path.is_some() && ui.button(tr("Modify / Repair...", "Değiştir / Onar...")).clicked() {
                             actions.push(UiAction::Modify { id: app.id.clone() });
                             ui.close_menu();
                         }
-                        if ui.button("Force Removal (Scan & Clean)").clicked() {
+                        if ui.button(tr("Force Removal (Scan & Clean)", "Zorla kaldır (Tara ve temizle)")).clicked() {
                             actions.push(UiAction::ForceRemove { id: app.id.clone() });
                             ui.close_menu();
                         }
                         if app.registry_hive.is_some()
                             && app.registry_key_path.is_some()
-                            && ui.button("Remove Entry Only").clicked()
+                            && ui.button(tr("Remove Entry Only", "Yalnızca liste kaydını kaldır")).clicked()
                         {
                             actions.push(UiAction::RemoveEntryOnly { id: app.id.clone() });
                             ui.close_menu();
                         }
-                        if ui.button("Preview Leftovers (Dry Scan)").clicked() {
+                        if ui.button(tr("Preview Leftovers (Dry Scan)", "Kalıntıları önizle (Deneme taraması)")).clicked() {
                             actions.push(UiAction::ScanLeftoversOnly { id: app.id.clone() });
                             ui.close_menu();
                         }
                         ui.separator();
                         if app.registry_hive.is_some()
                             && app.registry_key_path.is_some()
-                            && ui.button("Registry Entry (RegEdit)").clicked()
+                            && ui.button(tr("Registry Entry (RegEdit)", "Kayıt defteri girdisi (RegEdit)")).clicked()
                         {
                             actions.push(UiAction::JumpToRegistry { id: app.id.clone() });
                             ui.close_menu();
                         }
                         if app.install_location.is_some()
-                            && ui.button("Installation Folder").clicked()
+                            && ui.button(tr("Installation Folder", "Kurulum klasörü")).clicked()
                         {
                             actions.push(UiAction::OpenInstallFolder { id: app.id.clone() });
                             ui.close_menu();
                         }
-                        if app.url_info_about.is_some() && ui.button("Program Website").clicked() {
+                        if app.url_info_about.is_some() && ui.button(tr("Program Website", "Programın web sitesi")).clicked() {
                             actions.push(UiAction::OpenWebsite { id: app.id.clone() });
+                            ui.close_menu();
+                        }
+                        if !app.is_browser_pwa() && (app.uninstall_string.is_some() || app.quiet_uninstall_string.is_some() || app.msi_product_code.is_some())
+                            && ui.button(tr("Browse uninstall source", "Kaldırma kaynağını aç")).clicked() {
+                            actions.push(UiAction::OpenUninstallSource { id: app.id.clone() });
+                            ui.close_menu();
+                        }
+                        if app.package_family_name.as_ref().is_some_and(|family| !family.is_empty())
+                            && ui.button(tr("Open in Microsoft Store", "Microsoft Store’da aç")).clicked() {
+                            actions.push(UiAction::OpenStoreListing { id: app.id.clone() });
                             ui.close_menu();
                         }
                         if ui
                             .button(format!(
-                                "Google for \"{}\"",
+                                "{} \"{}\"",
+                                tr("Google for", "Google’da ara"),
                                 truncate_label(&app.display_name, 18)
                             ))
                             .clicked()
@@ -437,7 +482,7 @@ pub fn render_app_table(ui: &mut Ui, props: AppTableProps<'_>, palette: &Palette
                             ui.close_menu();
                         }
                         ui.separator();
-                        if ui.button("Copy Details").clicked() {
+                        if ui.button(tr("Copy Details", "Ayrıntıları kopyala")).clicked() {
                             actions.push(UiAction::CopyDetails { id: app.id.clone() });
                             ui.close_menu();
                         }

@@ -13,8 +13,9 @@ pub enum ActiveTab {
     Store,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SortColumn {
+    #[default]
     Name,
     Publisher,
     Version,
@@ -34,11 +35,15 @@ pub enum UiAction {
     ToggleTheme,
     RelaunchAdmin,
     ToggleSort(SortColumn),
+    ResetColumns,
+    ResizeColumn { index: usize, delta: f32 },
     SelectApp(String),
     ToggleMultiSelect(String),
     RangeSelect(String),
     ClearSelection,
     BatchUninstall { quiet: bool },
+    BatchForceRemove,
+    BatchRemoveEntries,
     Uninstall { id: String, quiet: bool },
     UninstallViaPkgMgr { id: String },
     Modify { id: String },
@@ -47,6 +52,8 @@ pub enum UiAction {
     ScanLeftoversOnly { id: String },
     JumpToRegistry { id: String },
     OpenInstallFolder { id: String },
+    OpenUninstallSource { id: String },
+    OpenStoreListing { id: String },
     OpenWebsite { id: String },
     GoogleSearch { id: String },
     CopyDetails { id: String },

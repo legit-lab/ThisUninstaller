@@ -9,7 +9,7 @@ use windows::Win32::System::Console::{AttachConsole, ATTACH_PARENT_PROCESS};
 /// or `None` to launch the normal desktop GUI.
 pub fn try_run_cli() -> Option<i32> {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.is_empty() {
+    if args.is_empty() || (args.len() == 1 && args[0].eq_ignore_ascii_case("/store_apps")) {
         return None;
     }
 

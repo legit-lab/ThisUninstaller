@@ -1,11 +1,11 @@
-use crate::theme::Palette;
+use crate::{language::text as tr, theme::Palette};
 use crate::views::titlebar::TITLEBAR_HEIGHT;
 use egui::{
     Align2, Color32, CornerRadius, FontId, Margin, Pos2, Rect, RichText, ScrollArea, Stroke, Ui,
     Vec2,
 };
 use uninstaller_core::{
-    format_bytes, BlockingProcess, CleanupReport, LeftoverItem, RiskLevel, TracedInstallLog,
+    format_bytes, AppEntry, BlockingProcess, CleanupReport, LeftoverItem, RiskLevel, TracedInstallLog,
 };
 
 #[derive(Debug, Clone)]
@@ -26,9 +26,11 @@ pub enum WizardStage {
         blocking_processes: Vec<BlockingProcess>,
         dry_preview: bool,
     },
-    Deleting,
+    Deleting { stopping: bool },
     Done(CleanupReport),
     Failed(String),
+    UninstallFailed { errors: Vec<String>, succeeded: Vec<AppEntry>, failed: Vec<AppEntry> },
+    ConfirmRemoveEntries(Vec<AppEntry>),
 }
 
 pub struct WizardState {
@@ -44,6 +46,11 @@ pub enum WizardAction {
     SkipWait,
     KillBlockingProcesses,
     ConfirmDelete,
+    StopDeleting,
+    ForceAfterFailure,
+    ScanSuccessful,
+    ConfirmRemoveEntries,
+    ExportLeftovers,
     Close,
 }
 
@@ -65,9 +72,10 @@ pub fn render_wizard_modal(
         WizardStage::Scanning { .. } => (520.0, 1),
         WizardStage::Review { items, .. } if items.is_empty() => (460.0, 2),
         WizardStage::Review { .. } => (580.0, 2),
-        WizardStage::Deleting => (450.0, 2),
+        WizardStage::Deleting { .. } => (450.0, 2),
         WizardStage::Done(_) => (490.0, 3),
         WizardStage::Failed(_) => (460.0, 3),
+        WizardStage::UninstallFailed { .. } | WizardStage::ConfirmRemoveEntries(_) => (520.0, 0),
     };
 
     egui::Area::new(egui::Id::new("uninstall_wizard_modal"))
@@ -125,7 +133,7 @@ pub fn render_wizard_modal(
                                     ui.spinner();
                                     ui.add_space(6.0);
                                     ui.label(
-                                        RichText::new("Install Monitor Active")
+                                        RichText::new(tr("Install Monitor Active", "Kurulum izleniyor"))
                                             .size(13.0)
                                             .strong()
                                             .color(palette.text_primary),
@@ -149,7 +157,7 @@ pub fn render_wizard_modal(
                                     ui.with_layout(
                                         egui::Layout::right_to_left(egui::Align::Center),
                                         |ui| {
-                                            if styled_secondary_btn(ui, "Cancel", palette).clicked()
+                                            if styled_secondary_btn(ui, tr("Cancel", "İptal"), palette).clicked()
                                             {
                                                 action = WizardAction::Cancel;
                                             }
@@ -189,14 +197,14 @@ pub fn render_wizard_modal(
                             modal_footer(ui, width, palette, |ui| {
                                 ui.horizontal(|ui| {
                                     ui.label(
-                                        RichText::new("Deterministic cleanup ready")
+                                        RichText::new(tr("Installation trace saved", "Kurulum kaydı kaydedildi"))
                                             .size(11.0)
                                             .color(palette.text_muted),
                                     );
                                     ui.with_layout(
                                         egui::Layout::right_to_left(egui::Align::Center),
                                         |ui| {
-                                            if styled_primary_btn(ui, "Done", palette).clicked() {
+                                            if styled_primary_btn(ui, tr("Done", "Bitti"), palette).clicked() {
                                                 action = WizardAction::Close;
                                             }
                                         },
@@ -221,7 +229,7 @@ pub fn render_wizard_modal(
                                 ui.add_space(8.0);
                                 ui.label(
                                     RichText::new(
-                                        "Tracking newly spawned uninstaller processes. Deep leftover scanning begins automatically on exit.",
+                                        tr("Tracking newly spawned uninstaller processes. Deep leftover scanning begins automatically on exit.", "Kaldırıcı ve başlattığı işlemler takip ediliyor. İşlemler bittiğinde kalıntı taraması başlayacak."),
                                     )
                                     .size(12.0)
                                     .color(palette.text_secondary),
@@ -231,7 +239,7 @@ pub fn render_wizard_modal(
                             paint_divider(ui, width, palette);
                             modal_footer(ui, width, palette, |ui| {
                                 ui.horizontal(|ui| {
-                                    if styled_secondary_btn(ui, "Cancel", palette).clicked() {
+                                    if styled_secondary_btn(ui, tr("Cancel", "İptal"), palette).clicked() {
                                         action = WizardAction::Cancel;
                                     }
                                     ui.with_layout(
@@ -243,7 +251,7 @@ pub fn render_wizard_modal(
                                                 palette,
                                             )
                                             .on_hover_text(
-                                                "Proceed immediately to leftover scanning",
+                                                tr("Proceed immediately to leftover scanning", "Doğrudan kalıntı taramasına geç"),
                                             )
                                             .clicked()
                                             {
@@ -261,7 +269,7 @@ pub fn render_wizard_modal(
                                 ui.horizontal(|ui| {
                                     ui.label(
                                         RichText::new(
-                                            "Scanning leftover files, Registry keys, Services & Scheduled Tasks...",
+                                            tr("Scanning leftover files, Registry keys, Services & Scheduled Tasks...", "Dosyalar, kayıt defteri anahtarları, hizmetler ve zamanlanmış görevler taranıyor…"),
                                         )
                                         .size(12.5)
                                         .color(palette.text_primary),
@@ -303,7 +311,7 @@ pub fn render_wizard_modal(
                                     ui.with_layout(
                                         egui::Layout::right_to_left(egui::Align::Center),
                                         |ui| {
-                                            if styled_secondary_btn(ui, "Cancel", palette).clicked()
+                                            if styled_secondary_btn(ui, tr("Cancel", "İptal"), palette).clicked()
                                             {
                                                 action = WizardAction::Cancel;
                                             }
@@ -333,7 +341,7 @@ pub fn render_wizard_modal(
                                         ui.add_space(4.0);
                                         ui.label(
                                             RichText::new(
-                                                "No remaining folders, shortcuts, startup items, or registry keys were detected.",
+                                                tr("No remaining folders, shortcuts, startup items, or registry keys were detected.", "Kalan klasör, kısayol, başlangıç öğesi veya kayıt defteri anahtarı bulunamadı."),
                                             )
                                             .size(12.0)
                                             .color(palette.text_secondary),
@@ -345,14 +353,14 @@ pub fn render_wizard_modal(
                                 modal_footer(ui, width, palette, |ui| {
                                     ui.horizontal(|ui| {
                                         ui.label(
-                                            RichText::new("Inventory refreshed automatically")
+                                            RichText::new(tr("Inventory refreshed automatically", "Program listesi otomatik yenilendi"))
                                                 .size(11.0)
                                                 .color(palette.text_muted),
                                         );
                                         ui.with_layout(
                                             egui::Layout::right_to_left(egui::Align::Center),
                                             |ui| {
-                                                if styled_primary_btn(ui, "Done", palette).clicked()
+                                                if styled_primary_btn(ui, tr("Done", "Bitti"), palette).clicked()
                                                 {
                                                     action = WizardAction::Close;
                                                 }
@@ -397,7 +405,7 @@ pub fn render_wizard_modal(
                                                         ),
                                                         |ui| {
                                                             if ui
-                                                                .small_button("Terminate")
+                                                                .small_button(tr("Terminate", "Sonlandır"))
                                                                 .clicked()
                                                             {
                                                                 action =
@@ -548,8 +556,11 @@ pub fn render_wizard_modal(
                                 paint_divider(ui, width, palette);
                                 modal_footer(ui, width, palette, |ui| {
                                     ui.horizontal(|ui| {
-                                        if styled_secondary_btn(ui, "Close", palette).clicked() {
+                                        if styled_secondary_btn(ui, tr("Close", "Kapat"), palette).clicked() {
                                             action = WizardAction::Close;
+                                        }
+                                        if styled_secondary_btn(ui, tr("Export HTML…", "HTML olarak aktar…"), palette).clicked() {
+                                            action = WizardAction::ExportLeftovers;
                                         }
 
                                         ui.with_layout(
@@ -557,7 +568,7 @@ pub fn render_wizard_modal(
                                             |ui| {
                                                 let del_btn = egui::Button::new(
                                                     RichText::new(format!(
-                                                        "Delete Selected ({selected_count})"
+                                                        "{} ({selected_count})", tr("Delete Selected", "Seçilenleri sil")
                                                     ))
                                                     .size(11.5)
                                                     .strong()
@@ -579,7 +590,7 @@ pub fn render_wizard_modal(
                                                 ui.add_space(4.0);
                                                 if styled_secondary_btn(
                                                     ui,
-                                                    "Select Safe Only",
+                                                    tr("Select Safe Only", "Yalnızca güvenlileri seç"),
                                                     palette,
                                                 )
                                                 .clicked()
@@ -596,20 +607,58 @@ pub fn render_wizard_modal(
                             }
                         }
 
-                        WizardStage::Deleting => {
+                        WizardStage::Deleting { stopping } => {
                             modal_body(ui, width, |ui| {
                                 ui.add_space(10.0);
                                 ui.horizontal(|ui| {
                                     ui.spinner();
                                     ui.add_space(6.0);
                                     ui.label(
-                                        RichText::new("Backing up Registry & removing selected items...")
+                                        RichText::new(if *stopping { tr("Stopping removal…", "Silme durduruluyor…") } else { tr("Backing up Registry & removing selected items...", "Kayıt defteri yedekleniyor ve seçilen öğeler siliniyor…") })
                                             .size(12.5)
                                             .strong()
                                             .color(palette.text_primary),
                                     );
                                 });
                                 ui.add_space(10.0);
+                            });
+                            modal_footer(ui, width, palette, |ui| {
+                                if !*stopping && styled_secondary_btn(ui, tr("Stop removal", "Silmeyi durdur"), palette).clicked() {
+                                    action = WizardAction::StopDeleting;
+                                }
+                            });
+                        }
+
+                        WizardStage::UninstallFailed { errors, succeeded, .. } => {
+                            modal_body(ui, width, |ui| {
+                                ui.label(tr("The uninstaller reported an error. Scan the failed programs for leftovers?", "Kaldırıcı hata bildirdi. Başarısız olan programların kalıntıları taransın mı?"));
+                                ScrollArea::vertical().max_height(140.0).show(ui, |ui| {
+                                    for error in errors { ui.label(error.as_str()); }
+                                });
+                            });
+                            modal_footer(ui, width, palette, |ui| {
+                                ui.horizontal(|ui| {
+                                    if styled_secondary_btn(ui, tr("Close", "Kapat"), palette).clicked() { action = WizardAction::Close; }
+                                    if !succeeded.is_empty() && styled_secondary_btn(ui, tr("Scan successful only", "Yalnızca başarılı olanları tara"), palette).clicked() {
+                                        action = WizardAction::ScanSuccessful;
+                                    }
+                                    if styled_primary_btn(ui, tr("Scan including failed", "Başarısız olanları da tara"), palette).clicked() { action = WizardAction::ForceAfterFailure; }
+                                });
+                            });
+                        }
+
+                        WizardStage::ConfirmRemoveEntries(apps) => {
+                            modal_body(ui, width, |ui| {
+                                ui.label(tr("Remove these entries from the installed programs list? Applications and files are kept.", "Bu kayıtlar kurulu programlar listesinden kaldırılsın mı? Programlar ve dosyalar korunur."));
+                                ScrollArea::vertical().max_height(150.0).show(ui, |ui| {
+                                    for app in apps { ui.label(&app.display_name); }
+                                });
+                            });
+                            modal_footer(ui, width, palette, |ui| {
+                                ui.horizontal(|ui| {
+                                    if styled_secondary_btn(ui, tr("Cancel", "İptal"), palette).clicked() { action = WizardAction::Close; }
+                                    if styled_primary_btn(ui, tr("Remove entries", "Liste kayıtlarını kaldır"), palette).clicked() { action = WizardAction::ConfirmRemoveEntries; }
+                                });
                             });
                         }
 
@@ -621,8 +670,11 @@ pub fn render_wizard_modal(
                                     ui.add_space(8.0);
                                     ui.label(
                                         RichText::new(format!(
-                                            "{} completely removed",
-                                            wizard.app_name
+                                            "{} · {}",
+                                            wizard.app_name,
+                                            if report.cancelled { tr("removal stopped", "silme durduruldu") }
+                                            else if report.failed_items.is_empty() { tr("removal finished", "silme tamamlandı") }
+                                            else { tr("removal finished with errors", "silme hatalarla tamamlandı") }
                                         ))
                                         .size(14.0)
                                         .strong()
@@ -696,14 +748,14 @@ pub fn render_wizard_modal(
                             modal_footer(ui, width, palette, |ui| {
                                 ui.horizontal(|ui| {
                                     ui.label(
-                                        RichText::new("Inventory refreshed automatically")
+                                        RichText::new(tr("Inventory refreshed automatically", "Program listesi otomatik yenilendi"))
                                             .size(11.0)
                                             .color(palette.text_muted),
                                     );
                                     ui.with_layout(
                                         egui::Layout::right_to_left(egui::Align::Center),
                                         |ui| {
-                                            if styled_primary_btn(ui, "Done", palette).clicked() {
+                                            if styled_primary_btn(ui, tr("Done", "Bitti"), palette).clicked() {
                                                 action = WizardAction::Close;
                                             }
                                         },
@@ -715,7 +767,7 @@ pub fn render_wizard_modal(
                         WizardStage::Failed(err) => {
                             modal_body(ui, width, |ui| {
                                 ui.label(
-                                    RichText::new("Uninstall did not complete")
+                                     RichText::new(tr("Uninstall did not complete", "Kaldırma tamamlanamadı"))
                                         .size(13.0)
                                         .strong()
                                         .color(palette.danger),
@@ -732,7 +784,7 @@ pub fn render_wizard_modal(
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
-                                        if styled_secondary_btn(ui, "Close", palette).clicked() {
+                                        if styled_secondary_btn(ui, tr("Close", "Kapat"), palette).clicked() {
                                             action = WizardAction::Close;
                                         }
                                     },
@@ -764,7 +816,7 @@ fn paint_backdrop(ctx: &egui::Context, palette: &Palette) {
 
 fn render_step_pills(ui: &mut Ui, active: usize, palette: &Palette) {
     // right-to-left order
-    let steps = ["Review & Clean", "Deep Scan", "Uninstall"];
+    let steps = [tr("Review & Clean", "İncele ve temizle"), tr("Deep Scan", "Ayrıntılı tara"), tr("Uninstall", "Kaldır")];
     for (rev_i, label) in steps.iter().enumerate() {
         let step_num = 2 - rev_i;
         let (prefix, color, strong) = if active > step_num {
@@ -909,6 +961,25 @@ fn render_group_section(
         if enabled && row_resp.clicked() {
             item.selected = !item.selected;
         }
+        row_resp.context_menu(|ui| {
+            if let Some(path) = item.fs_path.as_deref() {
+                if ui.button(tr("Browse in Explorer", "Dosya Gezgini’nde aç")).clicked() {
+                    if let Err(error) = uninstaller_core::open_in_explorer(path) {
+                        ui.label(error.to_string());
+                    } else { ui.close_menu(); }
+                }
+            } else if let (Some(hive), Some(subkey)) = (item.reg_hive, item.reg_subkey.as_deref()) {
+                if ui.button(tr("Browse in Registry Editor", "Kayıt Defteri Düzenleyicisi’nde aç")).clicked() {
+                    if let Err(error) = uninstaller_core::jump_to_registry(hive, subkey) {
+                        ui.label(error.to_string());
+                    } else { ui.close_menu(); }
+                }
+            }
+            if ui.button(tr("Copy path", "Yolu kopyala")).clicked() {
+                ui.ctx().copy_text(item.display_path.clone());
+                ui.close_menu();
+            }
+        });
         if row_resp.hovered() {
             ui.painter()
                 .rect_filled(row_rect, CornerRadius::ZERO, palette.bg_row_hover);

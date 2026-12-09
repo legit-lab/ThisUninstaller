@@ -1,5 +1,6 @@
 use crate::icons;
 use crate::theme::{Palette, ThemeMode};
+use crate::language::text as tr;
 use crate::views::{ActiveTab, UiAction};
 use egui::{Color32, CornerRadius, Pos2, Rect, RichText, Sense, Stroke, TextEdit, Ui, Vec2};
 
@@ -61,7 +62,7 @@ pub fn render_toolbar(ui: &mut Ui, props: ToolbarProps<'_>, palette: &Palette) -
                     ui.spacing_mut().item_spacing.x = 2.0;
                     if segment_tab(
                         ui,
-                        "Desktop",
+                        tr("Desktop", "Masaüstü"),
                         props.desktop_count,
                         props.active_tab == ActiveTab::Desktop,
                         palette,
@@ -70,7 +71,7 @@ pub fn render_toolbar(ui: &mut Ui, props: ToolbarProps<'_>, palette: &Palette) -
                     }
                     if segment_tab(
                         ui,
-                        "Store",
+                        tr("Store", "Mağaza"),
                         props.store_count,
                         props.active_tab == ActiveTab::Store,
                         palette,
@@ -105,7 +106,7 @@ pub fn render_toolbar(ui: &mut Ui, props: ToolbarProps<'_>, palette: &Palette) -
                         [edit_w, 18.0],
                         TextEdit::singleline(props.search_query)
                             .frame(false)
-                            .hint_text(RichText::new("Search...").color(palette.text_muted)),
+                            .hint_text(RichText::new(tr("Search...", "Ara...")).color(palette.text_muted)),
                     );
                     if props.focus_search {
                         resp.request_focus();
@@ -132,7 +133,7 @@ pub fn render_toolbar(ui: &mut Ui, props: ToolbarProps<'_>, palette: &Palette) -
                                 )
                                 .frame(false),
                             )
-                            .on_hover_text("Clear search (Esc)")
+                            .on_hover_text(tr("Clear search (Esc)", "Aramayı temizle (Esc)"))
                             .clicked()
                         {
                             props.search_query.clear();
@@ -146,11 +147,11 @@ pub fn render_toolbar(ui: &mut Ui, props: ToolbarProps<'_>, palette: &Palette) -
             ui.spacing_mut().item_spacing.x = 4.0;
 
             let settings_tip = if props.update_available {
-                "Settings  (Update available · Ctrl+,)"
+                tr("Settings  (Update available · Ctrl+,)", "Ayarlar (Güncelleme var · Ctrl+,)")
             } else if props.jev_active {
-                "Settings  (TypeSafe Jev: Active · Ctrl+,)"
+                tr("Settings  (TypeSafe Jev: Active · Ctrl+,)", "Ayarlar (TypeSafe Jev etkin · Ctrl+,)")
             } else {
-                "Settings, Updates & About  (Ctrl+,)"
+                tr("Settings, Updates & About  (Ctrl+,)", "Ayarlar, güncellemeler ve hakkında (Ctrl+,)")
             };
             if icon_button(ui, "btn_settings", settings_tip, true, palette, |p, c, col| {
                 let dot = if props.update_available {
@@ -166,8 +167,8 @@ pub fn render_toolbar(ui: &mut Ui, props: ToolbarProps<'_>, palette: &Palette) -
             }
 
             let theme_tip = match props.theme_mode {
-                ThemeMode::Dark => "Switch to Light theme",
-                ThemeMode::Light => "Switch to True Black theme",
+                ThemeMode::Dark => tr("Switch to Light theme", "Açık temaya geç"),
+                ThemeMode::Light => tr("Switch to True Black theme", "Tam siyah temaya geç"),
             };
             if icon_button(ui, "btn_theme", theme_tip, true, palette, |p, c, col| {
                 icons::paint_theme_icon(p, c, props.theme_mode, col);
@@ -178,7 +179,7 @@ pub fn render_toolbar(ui: &mut Ui, props: ToolbarProps<'_>, palette: &Palette) -
             if icon_button(
                 ui,
                 "btn_export",
-                "Export program list to HTML",
+                tr("Export program list to HTML", "Program listesini HTML olarak dışa aktar"),
                 true,
                 palette,
                 icons::paint_export_icon,
@@ -189,7 +190,7 @@ pub fn render_toolbar(ui: &mut Ui, props: ToolbarProps<'_>, palette: &Palette) -
             if icon_button(
                 ui,
                 "btn_monitor",
-                "Install & Monitor setup (.exe / .msi)",
+                tr("Install & Monitor setup (.exe / .msi)", "Kurulumu başlat ve izle (.exe / .msi)"),
                 true,
                 palette,
                 icons::paint_monitor_icon,
@@ -200,7 +201,7 @@ pub fn render_toolbar(ui: &mut Ui, props: ToolbarProps<'_>, palette: &Palette) -
             if icon_button(
                 ui,
                 "btn_refresh",
-                "Refresh inventory (F5)",
+                tr("Refresh inventory (F5)", "Listeyi yenile (F5)"),
                 !props.is_loading,
                 palette,
                 icons::paint_refresh_icon,
@@ -210,7 +211,7 @@ pub fn render_toolbar(ui: &mut Ui, props: ToolbarProps<'_>, palette: &Palette) -
 
             if !props.is_elevated {
                 let admin_btn = egui::Button::new(
-                    RichText::new("Admin").size(11.0).color(palette.warning),
+                    RichText::new(tr("Admin", "Yönetici")).size(11.0).color(palette.warning),
                 )
                 .fill(palette.warning_soft)
                 .stroke(Stroke::new(1.0_f32, palette.warning))
@@ -218,7 +219,7 @@ pub fn render_toolbar(ui: &mut Ui, props: ToolbarProps<'_>, palette: &Palette) -
                 .min_size(Vec2::new(48.0, 26.0));
                 if ui
                     .add(admin_btn)
-                    .on_hover_text("Relaunch elevated as Administrator")
+                    .on_hover_text(tr("Relaunch elevated as Administrator", "Yönetici olarak yeniden aç"))
                     .clicked()
                 {
                     actions.push(UiAction::RelaunchAdmin);

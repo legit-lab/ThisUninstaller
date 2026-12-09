@@ -13,6 +13,7 @@ const RESIZE_BORDER: f32 = 5.0;
 pub fn render_titlebar(
     ui: &mut Ui,
     app_icon: Option<&TextureHandle>,
+    minimize_to_tray: bool,
     palette: &Palette,
 ) {
     let rect = ui.max_rect();
@@ -93,7 +94,9 @@ pub fn render_titlebar(
         Stroke::new(1.1_f32, min_col),
     );
     if min_resp.clicked() {
-        ui.ctx().send_viewport_cmd(ViewportCommand::Minimized(true));
+        let command = if minimize_to_tray { ViewportCommand::Visible(false) }
+        else { ViewportCommand::Minimized(true) };
+        ui.ctx().send_viewport_cmd(command);
     }
 
     // Maximize / Restore

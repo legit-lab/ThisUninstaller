@@ -19,17 +19,19 @@ use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::Arc;
 use uninstaller_core::cache::CachedAppMetrics;
 use uninstaller_core::{
-    backups_dir, check_for_updates, delete_selected_leftovers_with_backup,
+    backups_dir, check_for_updates, delete_leftovers_cancellable,
     detect_distribution_channel, download_verify_and_apply_update, export_html,
     find_blocking_processes, inventory, is_elevated, jump_to_registry, list_backups,
     open_in_explorer, open_url, pick_installer_file, relaunch_elevated,
-    remove_uninstall_entry_only, restore_backup, run_modifier, run_monitored_install,
+    restore_backup, run_modifier, run_monitored_install,
     run_uninstaller, scan_leftovers, spawn_enrichment, spawn_registry_watcher, terminate_processes,
     uninstall_via_pkg_manager, AppEntry, AppId, BackupFileInfo, BlockingProcess, CleanupReport,
     DeterministicAdjudicator, DistributionChannel, EnrichmentEvent, InventoryCache, JevAdjudicator,
     LeftoverAdjudicator, LeftoverItem, ReleaseInfo, ScanProgress, TracedInstallLog,
     UpdateCheckOutcome, CURRENT_VERSION,
 };
+use uninstaller_core::shell::{export_leftovers_html, open_uninstall_source, pick_html_report_file};
+use uninstaller_core::scanner::remove_uninstall_entries;
 
 enum InventoryMsg {
     DesktopLoaded(Vec<AppEntry>),
@@ -50,6 +52,7 @@ enum WizardMsg {
     MonitorStatus(String),
     MonitorFinished(TracedInstallLog),
     Failed(String),
+    UninstallFailed { errors: Vec<String>, succeeded: Vec<AppEntry>, failed: Vec<AppEntry> },
 }
 
 enum UpdateMsg {
@@ -61,14 +64,14 @@ pub struct UninstallerApp {
     settings: AppSettings,
     active_tab: ActiveTab,
     search_query: String,
-    sort_col: SortColumn,
-    sort_asc: bool,
     selected_ids: HashSet<AppId>,
     anchor_id: Option<AppId>,
 
     desktop_apps: Vec<AppEntry>,
     store_apps: Vec<AppEntry>,
     cache: InventoryCache,
+    startup_inventory: Vec<AppEntry>,
+    recent_ids: HashSet<AppId>,
     brand_textures: Option<crate::icons::BrandTextures>,
     icons: HashMap<AppId, TextureHandle>,
     backups: Vec<BackupFileInfo>,
@@ -77,6 +80,7 @@ pub struct UninstallerApp {
     is_enriching: bool,
     is_elevated: bool,
     win11_corners_applied: bool,
+    tray: Option<crate::tray::TrayIcon>,
     distribution_channel: DistributionChannel,
     status_notice: Option<String>,
     show_settings: bool,
@@ -95,6 +99,7 @@ pub struct UninstallerApp {
     wizard_rx: Option<Receiver<WizardMsg>>,
     wizard_cancel: Arc<AtomicBool>,
     wizard_skip_wait: Arc<AtomicBool>,
+    close_after_cleanup: bool,
 }
 
 impl Drop for UninstallerApp {
@@ -118,6 +123,7 @@ impl UninstallerApp {
         let cache = InventoryCache::load();
         let desktop_apps = cache.desktop_apps.clone();
         let store_apps = cache.store_apps.clone();
+        let startup_inventory = desktop_apps.iter().chain(&store_apps).cloned().collect();
 
         let (watcher_tx, watcher_rx) = unbounded();
         let watcher_stop = Arc::new(AtomicBool::new(false));
@@ -129,15 +135,15 @@ impl UninstallerApp {
 
         let mut app = Self {
             settings,
-            active_tab: ActiveTab::Desktop,
+            active_tab: if std::env::args().any(|arg| arg.eq_ignore_ascii_case("/store_apps")) { ActiveTab::Store } else { ActiveTab::Desktop },
             search_query: String::new(),
-            sort_col: SortColumn::Name,
-            sort_asc: true,
             selected_ids: HashSet::new(),
             anchor_id: None,
             desktop_apps,
             store_apps,
             cache,
+            startup_inventory,
+            recent_ids: HashSet::new(),
             brand_textures: crate::icons::load_brand_textures(&cc.egui_ctx),
             icons: HashMap::new(),
             backups: list_backups(),
@@ -145,6 +151,7 @@ impl UninstallerApp {
             is_enriching: false,
             is_elevated: is_elevated(),
             win11_corners_applied: false,
+            tray: None,
             distribution_channel,
             status_notice: None,
             show_settings: false,
@@ -160,6 +167,7 @@ impl UninstallerApp {
             wizard_rx: None,
             wizard_cancel: Arc::new(AtomicBool::new(false)),
             wizard_skip_wait: Arc::new(AtomicBool::new(false)),
+            close_after_cleanup: false,
         };
 
         app.start_inventory_reload(cc.egui_ctx.clone());
@@ -268,6 +276,9 @@ impl UninstallerApp {
                 }
             }
             if got_desktop || got_store {
+                if !self.startup_inventory.is_empty() {
+                    self.recent_ids = recent_app_ids(&self.startup_inventory, self.desktop_apps.iter().chain(&self.store_apps));
+                }
                 self.is_loading_inventory = false;
                 self.status_notice = None;
                 let existing: HashSet<String> = self
@@ -399,6 +410,9 @@ impl UninstallerApp {
                             self.backups = list_backups();
                             wizard.stage = WizardStage::Done(report);
                             should_reload = true;
+                            if self.close_after_cleanup {
+                                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                            }
                         }
                         WizardMsg::MonitorStatus(status) => {
                             wizard.stage = WizardStage::MonitoringInstall { status };
@@ -409,6 +423,10 @@ impl UninstallerApp {
                         }
                         WizardMsg::Failed(err) => {
                             wizard.stage = WizardStage::Failed(err);
+                            should_reload = true;
+                        }
+                        WizardMsg::UninstallFailed { errors, succeeded, failed } => {
+                            wizard.stage = WizardStage::UninstallFailed { errors, succeeded, failed };
                             should_reload = true;
                         }
                     }
@@ -541,9 +559,12 @@ impl UninstallerApp {
             .name("uninstall-wizard".into())
             .spawn(move || {
                 if run_native_uninstall {
+                    let mut succeeded = Vec::new();
+                    let mut failed = Vec::new();
+                    let mut errors = Vec::new();
                     for (idx, app) in apps.iter().enumerate() {
                         if cancel.load(AtomicOrdering::Relaxed) {
-                            break;
+                            return;
                         }
                         let step = if apps.len() > 1 {
                             format!(
@@ -568,14 +589,20 @@ impl UninstallerApp {
                             run_uninstaller(app, quiet, &cancel, &skip_wait)
                         };
 
-                        if let Err(e) = res {
-                            if apps.len() == 1 {
-                                let _ = tx.send(WizardMsg::Failed(e.to_string()));
-                                ctx.request_repaint();
-                                return;
+                        if cancel.load(AtomicOrdering::Relaxed) { return; }
+                        match res {
+                            Ok(()) => succeeded.push(app.clone()),
+                            Err(error) => {
+                                failed.push(app.clone());
+                                errors.push(format!("{}: {error}", app.display_name));
                             }
                         }
                         skip_wait.store(false, AtomicOrdering::Relaxed);
+                    }
+                    if !failed.is_empty() {
+                        let _ = tx.send(WizardMsg::UninstallFailed { errors, succeeded, failed });
+                        ctx.request_repaint();
+                        return;
                     }
                     let _ = tx.send(WizardMsg::UninstallerDone);
                     ctx.request_repaint();
@@ -687,16 +714,17 @@ impl UninstallerApp {
 
         if let Some(w) = &mut self.wizard {
             w.was_mutating = true;
-            w.stage = WizardStage::Deleting;
+            w.stage = WizardStage::Deleting { stopping: false };
         }
         let auto_backup = self.settings.auto_backup_registry;
+        let cancel = self.wizard_cancel.clone();
         let (tx, rx) = unbounded();
         self.wizard_rx = Some(rx);
 
         std::thread::Builder::new()
             .name("leftover-delete".into())
             .spawn(move || {
-                let report = delete_selected_leftovers_with_backup(&label, &items, auto_backup);
+                let report = delete_leftovers_cancellable(&label, &items, auto_backup, &cancel);
                 let _ = tx.send(WizardMsg::DeleteFinished(report));
                 ctx.request_repaint();
             })
@@ -723,15 +751,11 @@ impl UninstallerApp {
                     self.launch_install_monitor(ctx.clone());
                 }
                 UiAction::ExportHtml => {
+                    let Some(dest) = pick_html_report_file("installed_programs.html") else { continue; };
                     let apps = match self.active_tab {
                         ActiveTab::Desktop => &self.desktop_apps,
                         ActiveTab::Store => &self.store_apps,
                     };
-                    let dest = std::env::var_os("USERPROFILE")
-                        .map(std::path::PathBuf::from)
-                        .unwrap_or_else(std::env::temp_dir)
-                        .join("Desktop")
-                        .join("installed_programs.html");
                     match export_html(apps, &dest) {
                         Ok(()) => {
                             self.status_notice = Some(format!("Exported to {}", dest.display()));
@@ -750,10 +774,11 @@ impl UninstallerApp {
                     self.show_settings = true;
                 }
                 UiAction::ToggleTheme => {
-                    self.settings.theme = match self.settings.theme {
+                    self.settings.theme = match self.settings.effective_theme(ctx) {
                         ThemeMode::Dark => ThemeMode::Light,
                         ThemeMode::Light => ThemeMode::Dark,
                     };
+                    self.settings.follow_system_theme = false;
                 }
                 UiAction::RelaunchAdmin => {
                     if relaunch_elevated().is_ok() {
@@ -763,13 +788,19 @@ impl UninstallerApp {
                     }
                 }
                 UiAction::ToggleSort(col) => {
-                    if self.sort_col == col {
-                        self.sort_asc = !self.sort_asc;
+                    if self.settings.sort_column == col {
+                        self.settings.sort_ascending = !self.settings.sort_ascending;
                     } else {
-                        self.sort_col = col;
-                        self.sort_asc = col != SortColumn::Size && col != SortColumn::InstallDate;
+                        self.settings.sort_column = col;
+                        self.settings.sort_ascending = col != SortColumn::Size && col != SortColumn::InstallDate;
                     }
                 }
+                UiAction::ResetColumns => {
+                    self.settings.sort_column = SortColumn::Name;
+                    self.settings.sort_ascending = true;
+                    self.settings.column_offsets = [0.0; 5];
+                }
+                UiAction::ResizeColumn { index, delta } => self.settings.column_offsets[index] += delta,
                 UiAction::SelectApp(id) => {
                     self.selected_ids.clear();
                     self.selected_ids.insert(id.clone());
@@ -808,14 +839,13 @@ impl UninstallerApp {
                     self.anchor_id = None;
                 }
                 UiAction::BatchUninstall { quiet } => {
-                    let apps: Vec<AppEntry> = visible_ids
-                        .iter()
-                        .filter(|id| self.selected_ids.contains(*id))
-                        .filter_map(|id| self.find_app(id).cloned())
-                        .collect();
-                    if !apps.is_empty() {
-                        self.launch_wizard_flow(apps, true, quiet, false, false, ctx.clone());
-                    }
+                    self.launch_wizard_flow(self.selected_apps(visible_ids), true, quiet, false, false, ctx.clone());
+                }
+                UiAction::BatchForceRemove => {
+                    self.launch_wizard_flow(self.selected_apps(visible_ids), false, false, false, false, ctx.clone());
+                }
+                UiAction::BatchRemoveEntries => {
+                    self.confirm_remove_entries(self.selected_apps(visible_ids));
                 }
                 UiAction::Uninstall { id, quiet } => {
                     if let Some(app) = self.find_app(&id).cloned() {
@@ -849,20 +879,7 @@ impl UninstallerApp {
                 }
                 UiAction::RemoveEntryOnly { id } => {
                     if let Some(app) = self.find_app(&id).cloned() {
-                        match remove_uninstall_entry_only(&app) {
-                            Ok(()) => {
-                                self.desktop_apps.retain(|a| a.id != id);
-                                self.selected_ids.remove(&id);
-                                self.status_notice = Some(format!(
-                                    "Removed registry entry for {}",
-                                    app.display_name
-                                ));
-                                self.start_inventory_reload(ctx.clone());
-                            }
-                            Err(e) => {
-                                self.status_notice = Some(format!("Remove entry failed: {e}"));
-                            }
-                        }
+                        self.confirm_remove_entries(vec![app]);
                     }
                 }
                 UiAction::ScanLeftoversOnly { id } => {
@@ -887,6 +904,19 @@ impl UninstallerApp {
                             if let Err(e) = open_in_explorer(loc) {
                                 self.status_notice = Some(format!("Explorer error: {e}"));
                             }
+                        }
+                    }
+                }
+                UiAction::OpenStoreListing { id } => {
+                    if let Some(family) = self.find_app(&id).and_then(|app| app.package_family_name.as_deref()) {
+                        let url = format!("ms-windows-store://pdp/?PFN={}", url_encode_query(family));
+                        if let Err(error) = open_url(&url) { self.status_notice = Some(error.to_string()); }
+                    }
+                }
+                UiAction::OpenUninstallSource { id } => {
+                    if let Some(app) = self.find_app(&id) {
+                        if let Err(error) = open_uninstall_source(app) {
+                            self.status_notice = Some(error.to_string());
                         }
                     }
                 }
@@ -948,7 +978,7 @@ impl UninstallerApp {
         indices.sort_by(|&ai, &bi| {
             let a = &list[ai];
             let b = &list[bi];
-            let ord = match self.sort_col {
+            let ord = match self.settings.sort_column {
                 SortColumn::Name => a
                     .display_name
                     .to_ascii_lowercase()
@@ -971,7 +1001,7 @@ impl UninstallerApp {
             } else {
                 ord
             };
-            if self.sort_asc {
+            if self.settings.sort_ascending {
                 ord
             } else {
                 ord.reverse()
@@ -980,6 +1010,30 @@ impl UninstallerApp {
 
         indices
     }
+
+    fn selected_apps(&self, visible_ids: &[AppId]) -> Vec<AppEntry> {
+        visible_ids.iter().filter(|id| self.selected_ids.contains(*id))
+            .filter_map(|id| self.find_app(id).cloned()).collect()
+    }
+
+    fn confirm_remove_entries(&mut self, mut apps: Vec<AppEntry>) {
+        apps.retain(|app| app.registry_hive.is_some() && app.registry_key_path.is_some());
+        if !apps.is_empty() {
+            self.wizard_rx = None;
+            self.wizard = Some(WizardState {
+                app_name: format!("Remove {} list entries", apps.len()),
+                was_mutating: false,
+                stage: WizardStage::ConfirmRemoveEntries(apps),
+            });
+        }
+    }
+}
+
+fn recent_app_ids<'a>(previous: &[AppEntry], current: impl Iterator<Item = &'a AppEntry>) -> HashSet<AppId> {
+    let previous: HashMap<_, _> = previous.iter().map(|app| (&app.id, app)).collect();
+    current.filter(|app| previous.get(&app.id).is_none_or(|old|
+        old.display_name != app.display_name || old.version != app.version || old.install_date != app.install_date
+    )).map(|app| app.id.clone()).collect()
 }
 
 impl eframe::App for UninstallerApp {
@@ -988,12 +1042,27 @@ impl eframe::App for UninstallerApp {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        crate::language::set_language(self.settings.language);
         if !self.win11_corners_applied {
             apply_win11_rounded_corners();
             self.win11_corners_applied = true;
         }
+        if self.settings.minimize_to_tray {
+            if self.tray.is_none() { self.tray = crate::tray::TrayIcon::register(); }
+        } else if self.tray.is_some() {
+            self.tray = None;
+        }
         self.pump_background_messages(ctx);
-        let palette = apply_theme(ctx, self.settings.theme);
+        if ctx.input(|input| input.viewport().close_requested()) {
+            if let Some(WizardState { stage: WizardStage::Deleting { stopping }, .. }) = self.wizard.as_mut() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.close_after_cleanup = true;
+                self.wizard_cancel.store(true, AtomicOrdering::Relaxed);
+                *stopping = true;
+            }
+        }
+        let theme = self.settings.effective_theme(ctx);
+        let palette = apply_theme(ctx, theme);
 
         let list = match self.active_tab {
             ActiveTab::Desktop => &self.desktop_apps,
@@ -1008,10 +1077,27 @@ impl eframe::App for UninstallerApp {
         let mut focus_search = false;
         let mut actions = Vec::new();
         let modal_open = self.wizard.is_some() || self.show_settings;
+        let wants_keyboard_input = ctx.wants_keyboard_input();
 
         ctx.input(|i| {
+            if !modal_open && i.modifiers.ctrl && i.key_pressed(egui::Key::Tab) {
+                actions.push(UiAction::SwitchTab(match self.active_tab {
+                    ActiveTab::Desktop => ActiveTab::Store,
+                    ActiveTab::Store => ActiveTab::Desktop,
+                }));
+            }
             if i.modifiers.command && i.key_pressed(egui::Key::F) {
                 focus_search = true;
+            }
+            if !modal_open && !wants_keyboard_input && !i.modifiers.ctrl && !i.modifiers.alt {
+                for event in &i.events {
+                    if let egui::Event::Text(text) = event {
+                        if !text.chars().all(char::is_control) {
+                            self.search_query.push_str(text);
+                            focus_search = true;
+                        }
+                    }
+                }
             }
             if i.modifiers.command && i.key_pressed(egui::Key::Comma) {
                 self.show_settings = true;
@@ -1046,7 +1132,7 @@ impl eframe::App for UninstallerApp {
                     let prev = cur_pos.map_or(0, |p| p.saturating_sub(1));
                     actions.push(UiAction::SelectApp(visible_ids[prev].clone()));
                 } else if (i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Enter))
-                    && !ctx.wants_keyboard_input()
+                    && !wants_keyboard_input
                 {
                     if self.selected_ids.len() >= 2 {
                         actions.push(UiAction::BatchUninstall { quiet: true });
@@ -1071,7 +1157,7 @@ impl eframe::App for UninstallerApp {
             )
             .show(ctx, |ui| {
                 let app_icon = self.brand_textures.as_ref().map(|b| &b.app_icon);
-                render_titlebar(ui, app_icon, &palette);
+                render_titlebar(ui, app_icon, self.tray.is_some(), &palette);
             });
 
         // Top compact toolbar
@@ -1100,7 +1186,7 @@ impl eframe::App for UninstallerApp {
                         is_elevated: self.is_elevated,
                         jev_active: self.settings.jev.is_ready(),
                         update_available: matches!(self.update_state, UpdateUiState::Available(_)),
-                        theme_mode: self.settings.theme,
+                        theme_mode: theme,
                     },
                     &palette,
                 );
@@ -1174,8 +1260,10 @@ impl eframe::App for UninstallerApp {
                     AppTableProps {
                         apps: &filtered_refs,
                         selected_ids: &self.selected_ids,
-                        sort_col: self.sort_col,
-                        sort_asc: self.sort_asc,
+                        sort_col: self.settings.sort_column,
+                        sort_asc: self.settings.sort_ascending,
+                        column_offsets: &self.settings.column_offsets,
+                        recent_ids: &self.recent_ids,
                         icons: &self.icons,
                     },
                     &palette,
@@ -1183,7 +1271,9 @@ impl eframe::App for UninstallerApp {
                 actions.extend(table_actions);
             });
 
-        self.handle_actions(actions, &visible_ids, ctx);
+        if !modal_open {
+            self.handle_actions(actions, &visible_ids, ctx);
+        }
 
         // Wizard modal
         if let Some(wizard) = &mut self.wizard {
@@ -1215,6 +1305,45 @@ impl eframe::App for UninstallerApp {
                 WizardAction::ConfirmDelete => {
                     self.execute_delete(ctx.clone());
                 }
+                WizardAction::StopDeleting => {
+                    self.wizard_cancel.store(true, AtomicOrdering::Relaxed);
+                    wizard.stage = WizardStage::Deleting { stopping: true };
+                }
+                action @ (WizardAction::ForceAfterFailure | WizardAction::ScanSuccessful) => {
+                    if let WizardStage::UninstallFailed { succeeded, failed, .. } = &wizard.stage {
+                        let mut apps = succeeded.clone();
+                        if action == WizardAction::ForceAfterFailure { apps.extend(failed.iter().cloned()); }
+                        self.launch_wizard_flow(apps, false, false, false, false, ctx.clone());
+                    }
+                }
+                WizardAction::ConfirmRemoveEntries => {
+                    if let WizardStage::ConfirmRemoveEntries(apps) = &wizard.stage {
+                        let apps = apps.clone();
+                        wizard.was_mutating = true;
+                        wizard.stage = WizardStage::Deleting { stopping: false };
+                        let (tx, rx) = unbounded();
+                        self.wizard_rx = Some(rx);
+                        self.wizard_cancel = Arc::new(AtomicBool::new(false));
+                        let backup = self.settings.auto_backup_registry;
+                        let cancel = self.wizard_cancel.clone();
+                        let ctx = ctx.clone();
+                        std::thread::spawn(move || {
+                            let report = remove_uninstall_entries(&apps, backup, &cancel);
+                            let _ = tx.send(WizardMsg::DeleteFinished(report));
+                            ctx.request_repaint();
+                        });
+                    }
+                }
+                WizardAction::ExportLeftovers => {
+                    if let WizardStage::Review { items, .. } = &wizard.stage {
+                        if let Some(path) = pick_html_report_file("leftover_scan.html") {
+                            self.status_notice = Some(match export_leftovers_html(&wizard.app_name, items, &path) {
+                                Ok(()) => format!("Exported to {}", path.display()),
+                                Err(error) => error.to_string(),
+                            });
+                        }
+                    }
+                }
                 WizardAction::Close => {
                     let reload = wizard.was_mutating;
                     self.wizard = None;
@@ -1232,7 +1361,7 @@ impl eframe::App for UninstallerApp {
             let brand_wordmark = self
                 .brand_textures
                 .as_ref()
-                .map(|b| (b.for_theme(self.settings.theme), b.aspect_ratio));
+                .map(|b| (b.for_theme(theme), b.aspect_ratio));
             match render_settings_modal(
                 ctx,
                 SettingsModalProps {

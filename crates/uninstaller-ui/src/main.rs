@@ -3,7 +3,9 @@
 mod app;
 mod cli;
 mod icons;
+mod language;
 mod theme;
+mod tray;
 mod views;
 
 use app::UninstallerApp;
@@ -27,6 +29,9 @@ fn main() -> eframe::Result {
     };
 
     let options = eframe::NativeOptions {
+        persistence_path: std::env::var_os("APPDATA").filter(|path| !path.is_empty()).map(|path| {
+            std::path::PathBuf::from(path).join("ThisUninstaller").join("data").join("app.ron")
+        }),
         viewport: egui::ViewportBuilder::default()
             .with_title("ThisUninstaller")
             .with_decorations(false)

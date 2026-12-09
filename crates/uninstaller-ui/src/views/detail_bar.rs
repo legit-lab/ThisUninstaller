@@ -1,4 +1,4 @@
-use crate::theme::Palette;
+use crate::{language::text as tr, theme::Palette};
 use crate::views::UiAction;
 use egui::{CornerRadius, RichText, Stroke, Ui};
 use uninstaller_core::{format_bytes, AppEntry};
@@ -24,14 +24,14 @@ pub fn render_detail_bar(
     ui.horizontal_centered(|ui| {
         if props.selected_count >= 2 {
             ui.label(
-                RichText::new(format!("{} selected", props.selected_count))
+                RichText::new(format!("{} {}", props.selected_count, tr("selected", "seçili")))
                     .size(11.5)
                     .strong()
                     .color(palette.text_primary),
             );
             ui.add_space(4.0);
             let batch_btn = egui::Button::new(
-                RichText::new("Batch Uninstall")
+                RichText::new(tr("Batch Uninstall", "Toplu kaldır"))
                     .size(11.0)
                     .color(palette.danger),
             )
@@ -44,7 +44,7 @@ pub fn render_detail_bar(
             if ui
                 .add(
                     egui::Button::new(
-                        RichText::new("Clear")
+                        RichText::new(tr("Clear", "Seçimi temizle"))
                             .size(11.0)
                             .color(palette.text_secondary),
                     )
@@ -61,13 +61,15 @@ pub fn render_detail_bar(
 
             let count_text = if props.shown_count == props.total_count {
                 format!(
-                    "{} programs  ·  {}",
+                    "{} {}  ·  {}",
                     props.total_count,
+                    tr("programs", "program"),
                     format_bytes(props.total_size_bytes)
                 )
             } else {
                 format!(
-                    "Showing {} of {}  ·  {}",
+                    "{} {}/{}  ·  {}",
+                    tr("Showing", "Gösterilen"),
                     props.shown_count,
                     props.total_count,
                     format_bytes(props.total_size_bytes)
@@ -87,9 +89,9 @@ pub fn render_detail_bar(
 
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let (priv_label, priv_color) = if props.is_elevated {
-                ("Administrator", palette.success)
+                (tr("Administrator", "Yönetici"), palette.success)
             } else {
-                ("Standard", palette.text_muted)
+                (tr("Standard", "Standart"), palette.text_muted)
             };
             ui.label(RichText::new(priv_label).size(11.0).color(priv_color));
 

@@ -1,4 +1,5 @@
 use crate::theme::{Palette, ThemeMode};
+use crate::language::{text as tr, Language};
 use crate::views::titlebar::TITLEBAR_HEIGHT;
 use egui::{
     Align2, Color32, CornerRadius, FontId, Margin, Pos2, Rect, RichText, ScrollArea, Sense, Stroke,
@@ -35,6 +36,18 @@ pub enum UpdateUiState {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppSettings {
     pub theme: ThemeMode,
+    #[serde(default)]
+    pub language: Language,
+    #[serde(default)]
+    pub follow_system_theme: bool,
+    #[serde(default)]
+    pub minimize_to_tray: bool,
+    #[serde(default)]
+    pub column_offsets: [f32; 5],
+    #[serde(default)]
+    pub sort_column: crate::views::SortColumn,
+    #[serde(default = "default_true")]
+    pub sort_ascending: bool,
     pub show_system_components: bool,
     #[serde(default = "default_true")]
     pub auto_backup_registry: bool,
@@ -47,10 +60,29 @@ fn default_true() -> bool {
     true
 }
 
+impl AppSettings {
+    pub fn effective_theme(&self, ctx: &egui::Context) -> ThemeMode {
+        if self.follow_system_theme {
+            match ctx.system_theme() {
+                Some(egui::Theme::Light) => return ThemeMode::Light,
+                Some(egui::Theme::Dark) => return ThemeMode::Dark,
+                None => {}
+            }
+        }
+        self.theme
+    }
+}
+
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
             theme: ThemeMode::Dark,
+            language: Language::default(),
+            follow_system_theme: false,
+            minimize_to_tray: false,
+            column_offsets: [0.0; 5],
+            sort_column: Default::default(),
+            sort_ascending: true,
             show_system_components: false,
             auto_backup_registry: true,
             auto_check_updates: false,
@@ -150,7 +182,7 @@ pub fn render_settings_modal(
                                         ui.horizontal(|ui| {
                                             ui.add_space(8.0);
                                             ui.label(
-                                                RichText::new("Settings")
+                                                RichText::new(tr("Settings", "Ayarlar"))
                                                     .size(13.0)
                                                     .strong()
                                                     .color(palette.text_primary),
@@ -167,7 +199,7 @@ pub fn render_settings_modal(
                                         nav_item(
                                             ui,
                                             inner_w,
-                                            "General",
+                                            tr("General", "Genel"),
                                             *props.active_tab == SettingsTab::General,
                                             None,
                                             false,
@@ -177,7 +209,7 @@ pub fn render_settings_modal(
                                         nav_item(
                                             ui,
                                             inner_w,
-                                            "Backups",
+                                            tr("Backups", "Yedekler"),
                                             *props.active_tab == SettingsTab::Backups,
                                             backups_badge.as_deref(),
                                             false,
@@ -187,7 +219,7 @@ pub fn render_settings_modal(
                                         nav_item(
                                             ui,
                                             inner_w,
-                                            "Updates",
+                                            tr("Updates", "Güncellemeler"),
                                             *props.active_tab == SettingsTab::Updates,
                                             None,
                                             has_update,
@@ -207,7 +239,7 @@ pub fn render_settings_modal(
                                         nav_item(
                                             ui,
                                             inner_w,
-                                            "About",
+                                            tr("About", "Hakkında"),
                                             *props.active_tab == SettingsTab::About,
                                             None,
                                             false,
@@ -251,11 +283,11 @@ pub fn render_settings_modal(
                                 ui.spacing_mut().item_spacing = Vec2::ZERO;
 
                                 let tab_title = match *props.active_tab {
-                                    SettingsTab::General => "General",
+                                    SettingsTab::General => tr("General", "Genel"),
                                     SettingsTab::Backups => "Registry Backups",
                                     SettingsTab::Updates => "Software Updates",
                                     SettingsTab::AiAssist => "AI Leftover Assist",
-                                    SettingsTab::About => "About ThisUninstaller",
+                                    SettingsTab::About => tr("About ThisUninstaller", "ThisUninstaller hakkında"),
                                 };
 
                                 // Content Header (44px)
@@ -575,13 +607,13 @@ fn render_general_tab(
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 1.0;
                 ui.label(
-                    RichText::new("Theme")
+                     RichText::new(tr("Theme", "Tema"))
                         .size(12.0)
                         .strong()
                         .color(palette.text_primary),
                 );
                 ui.label(
-                    RichText::new("Switch between True Black OLED and Layered Light.")
+                    RichText::new(tr("Choose a light, dark, or system theme.", "Açık, koyu veya sistem temasını seçin."))
                         .size(10.8)
                         .color(palette.text_muted),
                 );
@@ -597,20 +629,32 @@ fn render_general_tab(
                             ui.spacing_mut().item_spacing.x = 2.0;
                             theme_seg_pill(
                                 ui,
-                                "Light",
-                                settings.theme == ThemeMode::Light,
+                                tr("Light", "Açık"),
+                                !settings.follow_system_theme && settings.theme == ThemeMode::Light,
                                 palette,
-                                || settings.theme = ThemeMode::Light,
+                                || { settings.follow_system_theme = false; settings.theme = ThemeMode::Light; },
                             );
                             theme_seg_pill(
                                 ui,
-                                "True Black",
-                                settings.theme == ThemeMode::Dark,
+                                tr("True Black", "Tam Siyah"),
+                                !settings.follow_system_theme && settings.theme == ThemeMode::Dark,
                                 palette,
-                                || settings.theme = ThemeMode::Dark,
+                                || { settings.follow_system_theme = false; settings.theme = ThemeMode::Dark; },
                             );
+                            theme_seg_pill(ui, tr("System", "Sistem"), settings.follow_system_theme, palette,
+                                || settings.follow_system_theme = true);
                         });
                     });
+            });
+        });
+    });
+
+    section_card(ui, width, palette, |ui| {
+        ui.horizontal(|ui| {
+            ui.label(tr("Interface language", "Arayüz dili"));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.selectable_value(&mut settings.language, Language::Turkish, "Türkçe");
+                ui.selectable_value(&mut settings.language, Language::English, "English");
             });
         });
     });
@@ -619,8 +663,8 @@ fn render_general_tab(
     section_card(ui, width, palette, |ui| {
         if toggle_row(
             ui,
-            "Show Windows system components",
-            Some("Include OS components and Windows updates in the Desktop list."),
+            tr("Show Windows system components", "Windows sistem bileşenlerini göster"),
+            Some(tr("Include OS components and Windows updates in the Desktop list.", "Masaüstü listesine sistem bileşenlerini ve Windows güncellemelerini ekleyin.")),
             &mut settings.show_system_components,
             true,
             palette,
@@ -630,15 +674,19 @@ fn render_general_tab(
 
         paint_hdiv(ui, width - 28.0, palette);
 
+        toggle_row(ui, tr("Minimize to notification area", "Bildirim alanına küçült"), Some(tr("Click the tray icon to restore the window.", "Pencereyi açmak için bildirim alanındaki simgeye tıklayın.")),
+            &mut settings.minimize_to_tray, true, palette);
+        paint_hdiv(ui, width - 28.0, palette);
+
         let portable = channel == DistributionChannel::Portable;
         let sub = if portable {
-            "Opt-in check against official GitHub Releases when the app opens."
+            tr("Check official GitHub Releases when the app opens.", "Uygulama açıldığında GitHub sürümlerini kontrol edin.")
         } else {
-            "Updates are automatically managed by Microsoft Store."
+            tr("Updates are automatically managed by Microsoft Store.", "Güncellemeleri Microsoft Store yönetir.")
         };
         toggle_row(
             ui,
-            "Auto-check updates on startup",
+            tr("Auto-check updates on startup", "Açılışta güncellemeleri kontrol et"),
             Some(sub),
             &mut settings.auto_check_updates,
             portable,
@@ -664,7 +712,7 @@ fn render_general_tab(
                 );
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if secondary_btn(ui, "Clear Cache", 0.0, palette).clicked() {
+                if secondary_btn(ui, tr("Clear Cache", "Önbelleği temizle"), 0.0, palette).clicked() {
                     action = SettingsAction::ClearCache;
                 }
             });
@@ -744,7 +792,7 @@ fn render_backups_tab(
                     .color(palette.text_primary),
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if secondary_btn(ui, "Open Folder", 0.0, palette).clicked() {
+                if secondary_btn(ui, tr("Open Folder", "Klasörü aç"), 0.0, palette).clicked() {
                     action = SettingsAction::OpenBackupsFolder;
                 }
             });
@@ -772,7 +820,7 @@ fn render_backups_tab(
                             .truncate(),
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.small_button("Restore").clicked() {
+                            if ui.small_button(tr("Restore", "Geri yükle")).clicked() {
                                 action = SettingsAction::RestoreBackup(b.path.clone());
                             }
                             ui.label(
@@ -825,7 +873,7 @@ fn render_updates_tab(
                         update_state,
                         UpdateUiState::Checking | UpdateUiState::Installing
                     );
-                    if primary_btn(ui, "Check for Updates", !busy, palette).clicked() {
+                    if primary_btn(ui, tr("Check for Updates", "Güncellemeleri kontrol et"), !busy, palette).clicked() {
                         action = SettingsAction::CheckForUpdates;
                     }
                 }
