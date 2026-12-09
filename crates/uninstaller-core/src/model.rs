@@ -242,6 +242,7 @@ pub struct CleanupReport {
     pub scheduled_on_reboot_count: usize,
     pub backup_reg_path: Option<PathBuf>,
     pub failed_items: Vec<(String, String)>,
+    pub cancelled: bool,
 }
 
 /// Decoded RGBA icon bitmap ready for GPU texture upload.

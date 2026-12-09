@@ -96,38 +96,33 @@ pub fn backup_selected_registry_items(
 
     let mut content = String::from("Windows Registry Editor Version 5.00\r\n\r\n");
     let mut exported_keys = HashSet::new();
-    let mut exported_any = false;
-
     for item in reg_items {
+        let backup_error = || CoreError::Registry {
+            path: item.display_path.clone(),
+            message: "Could not back up the registry item before deletion".into(),
+        };
         let (Some(hive), Some(subkey)) = (item.reg_hive, item.reg_subkey.as_deref()) else {
-            continue;
+            return Err(backup_error());
         };
         let root = match hive {
             RegistryHive::Hklm => HKEY_LOCAL_MACHINE,
             RegistryHive::Hkcu => HKEY_CURRENT_USER,
         };
-        match item.kind {
+        let exported = match item.kind {
             LeftoverKind::RegistryKey => {
                 let dedup = format!("{}\\{}", hive.as_str(), subkey).to_ascii_lowercase();
-                if exported_keys.insert(dedup)
-                    && export_key_recursive(root, hive, subkey, 0, &mut content)
-                {
-                    exported_any = true;
-                }
+                !exported_keys.insert(dedup) || export_key_recursive(root, hive, subkey, 0, &mut content)
             }
             LeftoverKind::RegistryValue => {
-                if let Some(val_name) = item.reg_value_name.as_deref() {
-                    if export_single_value(root, hive, subkey, val_name, &mut content) {
-                        exported_any = true;
-                    }
-                }
+                item.reg_value_name.as_deref().is_some_and(|name|
+                    export_single_value(root, hive, subkey, name, &mut content)
+                )
             }
-            _ => {}
+            _ => false,
+        };
+        if !exported {
+            return Err(backup_error());
         }
-    }
-
-    if !exported_any {
-        return Ok(None);
     }
 
     let dir = backups_dir();
@@ -135,7 +130,7 @@ pub fn backup_selected_registry_items(
 
     let ts = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
+        .map(|d| d.as_nanos())
         .unwrap_or(0);
     let safe_label: String = label
         .chars()
@@ -206,10 +201,21 @@ fn export_key_recursive(
         if status == ERROR_NO_MORE_ITEMS {
             break;
         }
-        idx += 1;
         if status.is_err() {
-            continue;
+            if status == windows::Win32::Foundation::ERROR_MORE_DATA {
+                if data_len as usize > data_buf.len() {
+                    data_buf.resize(data_len as usize, 0);
+                    continue;
+                }
+                if name_buf.len() < 16_384 {
+                    name_buf.resize((name_buf.len() * 2).min(16_384), 0);
+                    continue;
+                }
+            }
+            unsafe { let _ = RegCloseKey(hkey); }
+            return false;
         }
+        idx += 1;
         let val_name = String::from_utf16_lossy(&name_buf[..name_len as usize]);
         format_reg_value(&val_name, val_type, &data_buf[..data_len as usize], out);
     }
@@ -237,9 +243,11 @@ fn export_key_recursive(
         if status == ERROR_NO_MORE_ITEMS {
             break;
         }
-        if status.is_ok() {
-            child_names.push(String::from_utf16_lossy(&k_buf[..k_len as usize]));
+        if status.is_err() {
+            unsafe { let _ = RegCloseKey(hkey); }
+            return false;
         }
+        child_names.push(String::from_utf16_lossy(&k_buf[..k_len as usize]));
     }
 
     unsafe {
@@ -248,7 +256,9 @@ fn export_key_recursive(
 
     for child in child_names {
         let nested = format!("{subkey}\\{child}");
-        let _ = export_key_recursive(root, hive, &nested, depth + 1, out);
+        if !export_key_recursive(root, hive, &nested, depth + 1, out) {
+            return false;
+        }
     }
 
     true

@@ -234,8 +234,9 @@ pub fn run_monitored_install(
         });
     }
 
-    if !sei.hProcess.is_invalid() {
-        let pid = unsafe { windows::Win32::System::Threading::GetProcessId(sei.hProcess) };
+    let process = sei.hProcess;
+    if !process.is_invalid() {
+        let pid = unsafe { windows::Win32::System::Threading::GetProcessId(process) };
         let no_skip = AtomicBool::new(false);
         let opts = ProcessWaitOptions {
             install_location: None,
@@ -245,9 +246,9 @@ pub fn run_monitored_install(
             skip_wait: &no_skip,
             force_terminate_on_cancel: false,
         };
-        wait_for_process_and_children(pid, Some(sei.hProcess), &opts);
+        wait_for_process_and_children(pid, Some(process), &opts);
         unsafe {
-            let _ = CloseHandle(sei.hProcess);
+            let _ = CloseHandle(process);
         }
     }
 

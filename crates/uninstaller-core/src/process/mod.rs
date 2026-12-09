@@ -71,11 +71,18 @@ pub fn run_modifier(app: &AppEntry, cancel: &AtomicBool) -> CoreResult<()> {
 /// Converts `msiexec /I{GUID}` (which opens Modify) into `msiexec /X{GUID}` (Uninstall),
 /// matching `CUninstallRegData::ProcessMSIModifyStuff`.
 pub fn normalize_msi_command(cmd: &str) -> String {
-    let lower = cmd.to_ascii_lowercase();
-    if !lower.contains("msiexec") {
+    if !is_msi_command(cmd) {
         return cmd.to_string();
     }
-    if let Some(pos) = lower.find("/i") {
+    let (_, args) = split_command_line(cmd);
+    let lower = args.to_ascii_lowercase();
+    let Some(switch) = lower.strip_prefix("/i").or_else(|| lower.strip_prefix("-i")) else {
+        return cmd.to_string();
+    };
+    // MSI maintenance registrations put /I before the product code.
+    // Keep other switches and quoted properties untouched.
+    if switch.starts_with(|c: char| c.is_whitespace() || c == '{' || c == '"') {
+        let pos = cmd.trim_end().len() - args.len();
         let mut out = String::with_capacity(cmd.len());
         out.push_str(&cmd[..pos]);
         out.push_str("/X");
@@ -129,11 +136,7 @@ fn launch_and_wait(
         unsafe {
             let _ = CloseHandle(pi.hThread);
         }
-        tracker::wait_for_process_and_children(pi.dwProcessId, Some(pi.hProcess), &wait_opts);
-        unsafe {
-            let _ = CloseHandle(pi.hProcess);
-        }
-        return Ok(());
+        return wait_for_uninstaller(command_line, pi.dwProcessId, pi.hProcess, &wait_opts);
     }
 
     // Fallback to ShellExecuteExW (handles UAC-required installers, .msi, .lnk, or shell verbs).
@@ -163,15 +166,49 @@ fn launch_and_wait(
         });
     }
 
-    if !sei.hProcess.is_invalid() {
-        let pid = unsafe { windows::Win32::System::Threading::GetProcessId(sei.hProcess) };
-        tracker::wait_for_process_and_children(pid, Some(sei.hProcess), &wait_opts);
-        unsafe {
-            let _ = CloseHandle(sei.hProcess);
-        }
+    let process = sei.hProcess;
+    if !process.is_invalid() {
+        let pid = unsafe { windows::Win32::System::Threading::GetProcessId(process) };
+        return wait_for_uninstaller(command_line, pid, process, &wait_opts);
     }
 
     Ok(())
+}
+
+fn wait_for_uninstaller(
+    command: &str,
+    pid: u32,
+    handle: windows::Win32::Foundation::HANDLE,
+    options: &tracker::ProcessWaitOptions<'_>,
+) -> CoreResult<()> {
+    use std::sync::atomic::Ordering;
+    use windows::Win32::System::Threading::GetExitCodeProcess;
+
+    tracker::wait_for_process_and_children(pid, Some(handle), options);
+    let mut code = 0;
+    let result = unsafe { GetExitCodeProcess(handle, &mut code) };
+    unsafe { let _ = CloseHandle(handle); }
+
+    if options.cancel.load(Ordering::Relaxed) {
+        return Err(CoreError::Cancelled);
+    }
+    if options.skip_wait.load(Ordering::Relaxed) {
+        return Ok(());
+    }
+    result?;
+    // Windows Installer can finish successfully while requesting a restart.
+    if code == 0 || (matches!(code, 1641 | 3010) && is_msi_command(command)) {
+        return Ok(());
+    }
+    Err(CoreError::ProcessExit { command: command.into(), code })
+}
+
+fn is_msi_command(command: &str) -> bool {
+    let (exe, _) = split_command_line(command);
+    std::path::Path::new(&exe)
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .is_some_and(|stem| stem.eq_ignore_ascii_case("msiexec"))
 }
 
 /// Splits a command line into `(executable, arguments)` preserving quoted paths.
@@ -203,6 +240,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn waits_for_real_process_and_reports_failed_exit_code() {
+        let cmd = std::env::var("ComSpec").unwrap_or_else(|_| "cmd.exe".into());
+        let cancel = AtomicBool::new(false);
+        let skip = AtomicBool::new(false);
+        let command = format!(r#""{cmd}" /D /C exit 37"#);
+        assert!(matches!(launch_and_wait(&command, None, false, &cancel, &skip),
+            Err(CoreError::ProcessExit { code: 37, .. })));
+        let command = format!(r#""{cmd}" /D /C exit 0"#);
+        assert!(launch_and_wait(&command, None, false, &cancel, &skip).is_ok());
+    }
+
+    #[test]
     fn rewrites_msi_modify_to_uninstall() {
         assert_eq!(
             normalize_msi_command("MsiExec.exe /I{11111111-2222-3333-4444-555555555555}"),
@@ -212,6 +261,8 @@ mod tests {
             normalize_msi_command(r#""C:\Program Files\Foo\uninstall.exe" /S"#),
             r#""C:\Program Files\Foo\uninstall.exe" /S"#
         );
+        assert_eq!(normalize_msi_command(r#"msiexec.exe /x {code} LOG="/input""#),
+            r#"msiexec.exe /x {code} LOG="/input""#);
     }
 
     #[test]

@@ -32,7 +32,7 @@ pub use monitor::{
 pub use process::tracker::{find_blocking_processes, terminate_processes, BlockingProcess};
 pub use process::{run_modifier, run_uninstaller};
 pub use scanner::{
-    delete_selected_leftovers, delete_selected_leftovers_with_backup, remove_uninstall_entry_only,
+    delete_leftovers_cancellable, delete_selected_leftovers, delete_selected_leftovers_with_backup, remove_uninstall_entry_only,
     scan_leftovers, ScanProgress,
 };
 pub use shell::{

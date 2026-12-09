@@ -77,6 +77,14 @@ pub fn scan_leftovers(
     cancel: &AtomicBool,
     mut on_progress: impl FnMut(ScanProgress),
 ) -> CoreResult<Vec<LeftoverItem>> {
+    let mut resolved;
+    let app = if app.install_location.is_none() {
+        if let Some(location) = crate::inventory::location::resolve_install_location(app) {
+            resolved = app.clone();
+            resolved.install_location = Some(location);
+            &resolved
+        } else { app }
+    } else { app };
     let mut ctx = ScanContext {
         cancel,
         items: Vec::new(),
@@ -143,6 +151,33 @@ pub fn remove_uninstall_entry_only(app: &AppEntry) -> CoreResult<()> {
     delete_registry_key(hive, subkey)
 }
 
+pub fn remove_uninstall_entries(
+    apps: &[AppEntry],
+    auto_backup_registry: bool,
+    cancel: &AtomicBool,
+) -> CleanupReport {
+    let items: Vec<_> = apps.iter().filter_map(|app| {
+        let hive = app.registry_hive?;
+        let subkey = app.registry_key_path.as_deref()?;
+        Some(LeftoverItem {
+            id: 0,
+            kind: LeftoverKind::RegistryKey,
+            display_path: format!("{}\\{subkey}", hive.short_name()),
+            fs_path: None,
+            reg_hive: Some(hive),
+            reg_subkey: Some(subkey.into()),
+            reg_value_name: None,
+            task_name: None,
+            size_bytes: None,
+            reason: app.display_name.clone(),
+            risk: crate::model::RiskLevel::Safe,
+            selected: true,
+            adjudication: None,
+        })
+    }).collect();
+    delete_leftovers_cancellable("uninstall-entries", &items, auto_backup_registry, cancel)
+}
+
 /// Safely deletes user-selected leftover filesystem, registry, and Task Scheduler entries.
 /// Optionally exports a native `.reg` safety backup before deleting any registry entries.
 pub fn delete_selected_leftovers_with_backup(
@@ -150,15 +185,36 @@ pub fn delete_selected_leftovers_with_backup(
     items: &[LeftoverItem],
     auto_backup_registry: bool,
 ) -> CleanupReport {
+    delete_leftovers_cancellable(label, items, auto_backup_registry, &AtomicBool::new(false))
+}
+
+pub fn delete_leftovers_cancellable(
+    label: &str,
+    items: &[LeftoverItem],
+    auto_backup_registry: bool,
+    cancel: &AtomicBool,
+) -> CleanupReport {
     let mut report = CleanupReport::default();
 
+    if cancel.load(Ordering::Relaxed) {
+        report.cancelled = true;
+        return report;
+    }
     if auto_backup_registry {
-        if let Ok(Some(backup_path)) = backup_selected_registry_items(label, items) {
-            report.backup_reg_path = Some(backup_path);
+        match backup_selected_registry_items(label, items) {
+            Ok(path) => report.backup_reg_path = path,
+            Err(error) => {
+                report.failed_items.push(("Registry backup".into(), error.to_string()));
+                return report;
+            }
         }
     }
 
     for item in items.iter().filter(|i| i.selected) {
+        if cancel.load(Ordering::Relaxed) {
+            report.cancelled = true;
+            break;
+        }
         match item.kind {
             LeftoverKind::Directory | LeftoverKind::File | LeftoverKind::Shortcut => {
                 let Some(path) = item.fs_path.as_deref() else {
@@ -312,7 +368,8 @@ fn delete_registry_key(hive: RegistryHive, subkey: &str) -> CoreResult<()> {
             root,
             PCWSTR(parent_w.as_ptr()),
             0,
-            KEY_WRITE | KEY_WOW64_64KEY,
+            KEY_WRITE | windows::Win32::System::Registry::KEY_READ | KEY_WOW64_64KEY
+                | windows::Win32::System::Registry::REG_SAM_FLAGS(windows::Win32::Storage::FileSystem::DELETE.0),
             &mut parent_hkey,
         );
         if open.is_err() {
@@ -366,4 +423,56 @@ fn delete_registry_value(hive: RegistryHive, subkey: &str, value_name: &str) -> 
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod cleanup_tests {
+    use super::*;
+
+    #[test]
+    fn cancellation_leaves_pending_file_and_retry_removes_it() {
+        let dir = std::env::temp_dir().join(format!("thisuninstaller-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("sample.txt");
+        std::fs::write(&path, b"fixture").unwrap();
+        let item = LeftoverItem {
+            id: 1,
+            kind: LeftoverKind::File,
+            display_path: path.display().to_string(),
+            fs_path: Some(path.clone()),
+            reg_hive: None,
+            reg_subkey: None,
+            reg_value_name: None,
+            task_name: None,
+            size_bytes: Some(7),
+            reason: "test file".into(),
+            risk: crate::model::RiskLevel::Safe,
+            selected: true,
+            adjudication: None,
+        };
+        let cancel = AtomicBool::new(true);
+        let report = delete_leftovers_cancellable("test", std::slice::from_ref(&item), false, &cancel);
+        assert!(report.cancelled && path.is_file());
+        cancel.store(false, Ordering::Relaxed);
+        let report = delete_leftovers_cancellable("test", &[item], false, &cancel);
+        assert_eq!(report.removed_count, 1, "{:?}", report.failed_items);
+        assert!(!path.exists());
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn removes_only_the_named_registry_subtree() {
+        use std::process::Command;
+        let root = format!(r"Software\ThisUninstallerTests-{}", std::process::id());
+        let target = format!(r"{root}\RemoveMe");
+        let keep = format!(r"{root}\KeepMe");
+        let status = |args: &[&str]| Command::new("reg.exe").args(args).output().unwrap().status.success();
+        assert!(status(&["add", &format!(r"HKCU\{target}\Nested"), "/v", "Test", "/d", "fixture", "/f"]));
+        assert!(status(&["add", &format!(r"HKCU\{keep}"), "/f"]));
+        let removed = delete_registry_key(RegistryHive::Hkcu, &target);
+        let missing = !status(&["query", &format!(r"HKCU\{target}")]);
+        let kept = status(&["query", &format!(r"HKCU\{keep}")]);
+        let _ = status(&["delete", &format!(r"HKCU\{root}"), "/f"]);
+        assert!(removed.is_ok() && missing && kept, "{removed:?}");
+    }
 }

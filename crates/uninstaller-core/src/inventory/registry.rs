@@ -3,7 +3,8 @@ use crate::model::{AppEntry, AppSource, RegistryHive, RegistryView};
 use crate::shell::to_wide;
 use std::path::PathBuf;
 use windows::core::{PCWSTR, PWSTR};
-use windows::Win32::Foundation::{ERROR_NO_MORE_ITEMS, FILETIME, SYSTEMTIME};
+use windows::Win32::Foundation::{ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS, FILETIME, SYSTEMTIME};
+use windows::Win32::System::ApplicationInstallationAndServicing::MsiGetProductInfoW;
 use windows::Win32::System::Registry::{
     RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, RegQueryInfoKeyW, RegQueryValueExW, HKEY,
     HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_32KEY, KEY_WOW64_64KEY,
@@ -13,9 +14,31 @@ use windows::Win32::System::Time::FileTimeToSystemTime;
 
 const UNINSTALL_SUBKEY: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall";
 
+pub(crate) fn msi_product_property(product_code: &str, property: PCWSTR) -> Option<String> {
+    let product = to_wide(product_code);
+    let product = PCWSTR(product.as_ptr());
+    let mut length = 0;
+    let status = unsafe { MsiGetProductInfoW(product, property, PWSTR::null(), Some(&mut length)) };
+    if (status != ERROR_SUCCESS.0 && status != ERROR_MORE_DATA.0) || length == 0 {
+        return None;
+    }
+    length += 1;
+    let mut value = vec![0u16; length as usize];
+    let status = unsafe { MsiGetProductInfoW(product, property, PWSTR(value.as_mut_ptr()), Some(&mut length)) };
+    (status == ERROR_SUCCESS.0).then(|| String::from_utf16_lossy(&value[..length as usize]))
+}
+
 /// Enumerates Win32 and MSI applications from HKLM (64-bit & 32-bit views) and HKCU.
 pub fn load_registry_apps(include_system_components: bool) -> CoreResult<Vec<AppEntry>> {
     let mut apps = Vec::with_capacity(256);
+    let native_is_32_bit = cfg!(target_arch = "x86") && {
+        use windows::Win32::System::SystemInformation::{GetNativeSystemInfo, PROCESSOR_ARCHITECTURE_INTEL, SYSTEM_INFO};
+        let mut info = SYSTEM_INFO::default();
+        unsafe {
+            GetNativeSystemInfo(&mut info);
+            info.Anonymous.Anonymous.wProcessorArchitecture == PROCESSOR_ARCHITECTURE_INTEL
+        }
+    };
 
     read_uninstall_root(
         HKEY_LOCAL_MACHINE,
@@ -25,14 +48,16 @@ pub fn load_registry_apps(include_system_components: bool) -> CoreResult<Vec<App
         include_system_components,
         &mut apps,
     );
-    read_uninstall_root(
-        HKEY_LOCAL_MACHINE,
-        RegistryHive::Hklm,
-        RegistryView::Wow6432,
-        KEY_READ | KEY_WOW64_32KEY,
-        include_system_components,
-        &mut apps,
-    );
+    if !native_is_32_bit {
+        read_uninstall_root(
+            HKEY_LOCAL_MACHINE,
+            RegistryHive::Hklm,
+            RegistryView::Wow6432,
+            KEY_READ | KEY_WOW64_32KEY,
+            include_system_components,
+            &mut apps,
+        );
+    }
     read_uninstall_root(
         HKEY_CURRENT_USER,
         RegistryHive::Hkcu,

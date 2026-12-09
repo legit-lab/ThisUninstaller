@@ -198,6 +198,28 @@ pub fn open_in_explorer(path: &Path) -> CoreResult<()> {
     Ok(())
 }
 
+pub fn open_uninstall_source(app: &AppEntry) -> CoreResult<()> {
+    use windows::Win32::System::ApplicationInstallationAndServicing::{
+        INSTALLPROPERTY_INSTALLSOURCE, INSTALLPROPERTY_LOCALPACKAGE,
+    };
+
+    let msi_source = app.msi_product_code.as_deref().and_then(|guid| {
+        [INSTALLPROPERTY_INSTALLSOURCE, INSTALLPROPERTY_LOCALPACKAGE]
+            .into_iter()
+            .filter_map(|property| crate::inventory::registry::msi_product_property(guid, property))
+            .map(std::path::PathBuf::from)
+            .find(|path| path.exists())
+    });
+    let path = msi_source.or_else(|| {
+        [app.uninstall_string.as_deref(), app.quiet_uninstall_string.as_deref()]
+            .into_iter().flatten()
+            .filter_map(crate::inventory::location::extract_executable_path)
+            .find(|path| path.is_absolute() && path.is_file())
+    });
+    let path = path.ok_or_else(|| CoreError::MissingUninstallCommand(app.display_name.clone()))?;
+    open_in_explorer(&path)
+}
+
 /// Opens a URL in the user's default browser.
 pub fn open_url(url: &str) -> CoreResult<()> {
     let verb = to_wide("open");
@@ -297,6 +319,59 @@ pub fn pick_installer_file() -> Option<std::path::PathBuf> {
         }
         result
     }
+}
+
+pub fn pick_html_report_file(name: &str) -> Option<std::path::PathBuf> {
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_INPROC_SERVER,
+        COINIT_APARTMENTTHREADED,
+    };
+    use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
+    use windows::Win32::UI::Shell::{FileSaveDialog, IFileSaveDialog, SIGDN_FILESYSPATH};
+
+    unsafe {
+        let com_init = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
+        let result = (|| {
+            let dialog: IFileSaveDialog =
+                CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+            let name = to_wide(name);
+            let filters = [COMDLG_FILTERSPEC {
+                pszName: windows::core::w!("HTML files"),
+                pszSpec: windows::core::w!("*.html"),
+            }];
+            dialog.SetFileTypes(&filters).ok()?;
+            dialog.SetDefaultExtension(windows::core::w!("html")).ok()?;
+            dialog.SetFileName(PCWSTR(name.as_ptr())).ok()?;
+            dialog.Show(None).ok()?;
+            let item = dialog.GetResult().ok()?;
+            let value = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+            let path = value.to_string().ok().map(std::path::PathBuf::from);
+            CoTaskMemFree(Some(value.0.cast()));
+            path
+        })();
+        if com_init { CoUninitialize(); }
+        result
+    }
+}
+
+pub fn export_leftovers_html(
+    name: &str,
+    items: &[crate::model::LeftoverItem],
+    destination: &Path,
+) -> CoreResult<()> {
+    let mut file = File::create(destination)?;
+    writeln!(file, "<!doctype html><html lang=\"en\"><meta charset=\"utf-8\">\
+        <title>Leftover scan</title><style>body{{font:16px system-ui;margin:2em}}\
+        table{{border-collapse:collapse}}th,td{{text-align:left;padding:.4em;border:1px solid #bbb}}</style>\
+        <h1>{}</h1><p>{} leftovers</p><table><thead><tr><th>Path</th><th>Type</th>\
+        <th>Risk</th><th>Reason</th><th>Selected</th></tr></thead><tbody>", escape_html(name), items.len())?;
+    for item in items {
+        writeln!(file, "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+            escape_html(&item.display_path), item.kind.label(), item.risk.label(),
+            escape_html(&item.reason), if item.selected { "Yes" } else { "No" })?;
+    }
+    writeln!(file, "</tbody></table></html>")?;
+    Ok(())
 }
 
 fn escape_html(input: &str) -> String {

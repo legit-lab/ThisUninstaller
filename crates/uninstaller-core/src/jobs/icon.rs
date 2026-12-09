@@ -17,8 +17,9 @@ use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, GetIconInfo, HICON, I
 /// 1. UWP/Store PNG logo (resolves `.scale-*` / `.targetsize-*` asset variants)
 /// 2. `DisplayIcon` (`path,index` or direct `.ico`/`.png`)
 /// 3. Executable extracted from `UninstallString`
-/// 4. First non-uninstaller `.exe` inside `InstallLocation`
-/// 5. Matching Start Menu `.lnk` shortcut target/icon via `IShellLinkW`
+/// 4. The Windows Installer product icon
+/// 5. First non-uninstaller `.exe` inside `InstallLocation`
+/// 6. Matching Start Menu `.lnk` shortcut target/icon via `IShellLinkW`
 pub fn extract_app_icon(app: &AppEntry) -> Option<IconRgba> {
     if app.source == AppSource::StoreUwp {
         if let Some(logo) = resolve_uwp_logo_path(app) {
@@ -45,6 +46,10 @@ pub fn extract_app_icon(app: &AppEntry) -> Option<IconRgba> {
         }
     }
 
+    if let Some(icon) = app.msi_product_code.as_deref().and_then(extract_msi_icon) {
+        return Some(icon);
+    }
+
     if let Some(loc) = &app.install_location {
         if let Some(exe) = pick_main_executable(loc) {
             if let Some(icon) = extract_from_file(&exe, 0) {
@@ -60,6 +65,13 @@ pub fn extract_app_icon(app: &AppEntry) -> Option<IconRgba> {
     }
 
     None
+}
+
+fn extract_msi_icon(product_code: &str) -> Option<IconRgba> {
+    use windows::Win32::System::ApplicationInstallationAndServicing::INSTALLPROPERTY_PRODUCTICON;
+
+    let path = crate::inventory::registry::msi_product_property(product_code, INSTALLPROPERTY_PRODUCTICON)?;
+    extract_from_icon_spec(&path)
 }
 
 /// Resolves UWP package PNG logos including MRT scale/targetsize qualifiers
@@ -330,10 +342,11 @@ fn extract_from_file(path: &Path, index: i32) -> Option<IconRgba> {
             SHGFI_ICON | SHGFI_SMALLICON,
         )
     };
-    if res != 0 && !shfi.hIcon.is_invalid() {
-        let rgba = hicon_to_rgba(shfi.hIcon);
+    let icon = shfi.hIcon;
+    if res != 0 && !icon.is_invalid() {
+        let rgba = hicon_to_rgba(icon);
         unsafe {
-            let _ = DestroyIcon(shfi.hIcon);
+            let _ = DestroyIcon(icon);
         }
         return rgba;
     }

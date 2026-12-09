@@ -4,6 +4,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
+use windows::core::PCWSTR;
+use windows::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH};
 
 const CACHE_VERSION: u32 = 2;
 
@@ -72,11 +74,14 @@ impl InventoryCache {
         let tmp = path.with_extension("json.tmp");
         let bytes = serde_json::to_vec(self)?;
         fs::write(&tmp, bytes)?;
-        // Windows `fs::rename` fails if destination exists; replace safely.
-        if path.exists() {
-            let _ = fs::remove_file(path);
+        let tmp_w = crate::shell::to_wide(&tmp);
+        let destination = crate::shell::to_wide(path);
+        unsafe {
+            MoveFileExW(
+                PCWSTR(tmp_w.as_ptr()), PCWSTR(destination.as_ptr()),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )?;
         }
-        fs::rename(&tmp, path)?;
         Ok(())
     }
 
