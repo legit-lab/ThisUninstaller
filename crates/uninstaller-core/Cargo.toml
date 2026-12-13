@@ -3,6 +3,8 @@ name = "uninstaller-core"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+authors.workspace = true
+repository.workspace = true
 description = "Fast, native Windows uninstaller, process-tree tracker, and surgical leftover scanner."
 
 [dependencies]

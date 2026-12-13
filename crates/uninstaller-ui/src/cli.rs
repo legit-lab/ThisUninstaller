@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use uninstaller_core::{
-    export_html, format_bytes, inventory, scan_leftovers, DeterministicAdjudicator,
+    export_html, format_bytes, inventory, resolve_target, scan_leftovers, DeterministicAdjudicator,
 };
 use windows::Win32::System::Console::{AttachConsole, ATTACH_PARENT_PROCESS};
 
@@ -39,12 +39,24 @@ pub fn try_run_cli() -> Option<i32> {
         return Some(cmd_scan(query, include_store, include_system, as_json));
     }
 
+    if let Some(pos) = args.iter().position(|a| a == "--scan-path") {
+        let Some(target) = args.get(pos + 1) else {
+            eprintln!("error: --scan-path requires a file, shortcut, or folder path");
+            return Some(1);
+        };
+        return Some(cmd_scan_path(PathBuf::from(target), as_json));
+    }
+
     if let Some(pos) = args.iter().position(|a| a == "--export") {
         let Some(path) = args.get(pos + 1) else {
             eprintln!("error: --export requires an output HTML path");
             return Some(1);
         };
-        return Some(cmd_export(PathBuf::from(path), include_store, include_system));
+        return Some(cmd_export(
+            PathBuf::from(path),
+            include_store,
+            include_system,
+        ));
     }
 
     eprintln!("Unknown arguments: {}", args.join(" "));
@@ -59,6 +71,7 @@ fn print_help() {
     println!("  ThisUninstaller.exe                           Launch GUI");
     println!("  ThisUninstaller.exe --list [--store] [--system] [--json]");
     println!("  ThisUninstaller.exe --scan <name> [--store] [--json]");
+    println!("  ThisUninstaller.exe --scan-path <exe|lnk|dir> [--json]");
     println!("  ThisUninstaller.exe --export <out.html> [--store]");
 }
 
@@ -118,19 +131,21 @@ fn cmd_scan(query: &str, store: bool, include_system: bool, as_json: bool) -> i3
         return 1;
     };
 
-    let q = query.to_ascii_lowercase();
+    let q = query.to_lowercase();
     let Some(app) = apps
         .iter()
-        .find(|a| a.display_name.to_ascii_lowercase() == q)
-        .or_else(|| {
-            apps.iter()
-                .find(|a| a.display_name.to_ascii_lowercase().contains(&q))
-        })
+        .find(|a| a.display_name.to_lowercase() == q)
+        .or_else(|| apps.iter().find(|a| a.package_apps.iter().any(|n| n.to_lowercase() == q)))
+        .or_else(|| apps.iter().find(|a| a.matches_name(&q)))
     else {
         eprintln!("No installed program matched '{query}'");
         return 1;
     };
 
+    print_scan(app, as_json)
+}
+
+fn print_scan(app: &uninstaller_core::AppEntry, as_json: bool) -> i32 {
     let cancel = AtomicBool::new(false);
     let items = match scan_leftovers(app, Some(&DeterministicAdjudicator), &cancel, |_| {}) {
         Ok(i) => i,
@@ -144,6 +159,7 @@ fn cmd_scan(query: &str, store: bool, include_system: bool, as_json: bool) -> i3
         let payload = serde_json::json!({
             "app": app.display_name,
             "source": app.display_type_label(),
+            "install_location": app.install_location,
             "leftovers": items,
         });
         println!(
@@ -153,7 +169,11 @@ fn cmd_scan(query: &str, store: bool, include_system: bool, as_json: bool) -> i3
         return 0;
     }
 
-    println!("Leftover preview for '{}' ({} item(s)):", app.display_name, items.len());
+    println!(
+        "Leftover preview for '{}' ({} item(s)):",
+        app.display_name,
+        items.len()
+    );
     for item in &items {
         println!(
             "  [{:<9}] [{:<8}] {}",
@@ -163,6 +183,16 @@ fn cmd_scan(query: &str, store: bool, include_system: bool, as_json: bool) -> i3
         );
     }
     0
+}
+
+fn cmd_scan_path(path: PathBuf, as_json: bool) -> i32 {
+    match resolve_target(&path) {
+        Ok(app) => print_scan(&app, as_json),
+        Err(e) => {
+            eprintln!("Target error: {e}");
+            1
+        }
+    }
 }
 
 fn cmd_export(dest: PathBuf, store: bool, include_system: bool) -> i32 {
@@ -188,6 +218,9 @@ fn clip(s: &str, max: usize) -> String {
     if chars.len() <= max {
         s.to_string()
     } else {
-        format!("{}…", chars[..max.saturating_sub(1)].iter().collect::<String>())
+        format!(
+            "{}…",
+            chars[..max.saturating_sub(1)].iter().collect::<String>()
+        )
     }
 }

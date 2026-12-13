@@ -35,6 +35,7 @@ fn main() -> eframe::Result {
         viewport: egui::ViewportBuilder::default()
             .with_title("ThisUninstaller")
             .with_decorations(false)
+            .with_drag_and_drop(true)
             .with_icon(icons::generate_window_icon())
             .with_inner_size([836.0, 540.0])
             .with_min_inner_size([680.0, 420.0]),

@@ -33,7 +33,7 @@ impl ColumnLayout {
     fn compute(left: f32, total_width: f32, offsets: &[f32; 5]) -> Self {
         let installed_w = 86.0;
         let size_w = 84.0;
-        let source_w = 60.0;
+        let source_w = 64.0;
         let version_w = 78.0;
         let publisher_w = if total_width >= 760.0 { 164.0 } else { 118.0 };
         let fixed = publisher_w + version_w + source_w + size_w + installed_w;
@@ -178,6 +178,15 @@ pub fn render_app_table(ui: &mut Ui, props: AppTableProps<'_>, palette: &Palette
 
                     let (row_rect, resp) =
                         ui.allocate_exact_size(Vec2::new(row_w, ROW_HEIGHT), Sense::click());
+                    if resp.hovered() && app.package_apps.iter().any(|name| name != &app.display_name) {
+                        let mut names = app.package_apps.clone();
+                        names.sort();
+                        names.dedup();
+                        resp.clone().on_hover_text(format!("{}\n{}", tr(
+                            "Removing this package also removes these apps",
+                            "Bu paketle birlikte kaldırılacak uygulamalar",
+                        ), names.join("\n")));
+                    }
                     let cols = ColumnLayout::compute(row_rect.left(), row_rect.width(), props.column_offsets);
 
                     let row_bg = if is_selected {
@@ -288,7 +297,7 @@ pub fn render_app_table(ui: &mut Ui, props: AppTableProps<'_>, palette: &Palette
                         );
                     }
 
-                    // Col 3: Type pill (shows Traced / Winget / Scoop / Choco / Web / MSI / Store / Win32)
+                    // Col 3: Type pill (shows Traced / Winget / Scoop / Choco / Web / Portable / MSI / Store / Win32)
                     let (tag_label, tag_fg, tag_bg) = if app.is_traced {
                         ("Traced", palette.success, palette.success_soft)
                     } else if let Some(pm) = &app.pkg_manager {
@@ -299,6 +308,7 @@ pub fn render_app_table(ui: &mut Ui, props: AppTableProps<'_>, palette: &Palette
                         match app.source {
                             AppSource::DesktopMsi => ("MSI", palette.accent, palette.accent_soft),
                             AppSource::StoreUwp => ("Store", palette.success, palette.success_soft),
+                            AppSource::Portable => ("Portable", palette.warning, palette.warning_soft),
                             AppSource::DesktopWin32 => {
                                 ("Win32", palette.text_muted, palette.bg_elevated)
                             }
@@ -306,7 +316,7 @@ pub fn render_app_table(ui: &mut Ui, props: AppTableProps<'_>, palette: &Palette
                     };
                     let pill_rect = Rect::from_center_size(
                         Pos2::new((cols.source.0 + cols.source.1) * 0.5, cy),
-                        Vec2::new(42.0, 16.0),
+                        Vec2::new(48.0, 16.0),
                     );
                     p.rect_filled(pill_rect, CornerRadius::same(3), tag_bg);
                     p.text(
@@ -398,38 +408,45 @@ pub fn render_app_table(ui: &mut Ui, props: AppTableProps<'_>, palette: &Palette
                             }
                             ui.separator();
                         }
-                        if ui.button(tr("Uninstall...", "Kaldır...")).clicked() {
-                            actions.push(UiAction::Uninstall {
-                                id: app.id.clone(),
-                                quiet: false,
-                            });
-                            ui.close_menu();
-                        }
-                        if app.quiet_uninstall_string.is_some()
-                            && ui.button(tr("Quiet Uninstall", "Sessiz kaldır")).clicked()
-                        {
-                            actions.push(UiAction::Uninstall {
-                                id: app.id.clone(),
-                                quiet: true,
-                            });
-                            ui.close_menu();
-                        }
-                        if let Some(pm) = &app.pkg_manager {
-                            if ui
-                                .button(format!("Uninstall via {} ({})", pm.label(), pm.package_id()))
-                                .clicked()
-                            {
-                                actions.push(UiAction::UninstallViaPkgMgr { id: app.id.clone() });
+                        if app.has_native_uninstaller() {
+                            if ui.button(tr("Uninstall...", "Kaldır...")).clicked() {
+                                actions.push(UiAction::Uninstall {
+                                    id: app.id.clone(),
+                                    quiet: false,
+                                });
                                 ui.close_menu();
                             }
-                        }
-                        if app.modify_path.is_some() && ui.button(tr("Modify / Repair...", "Değiştir / Onar...")).clicked() {
-                            actions.push(UiAction::Modify { id: app.id.clone() });
-                            ui.close_menu();
-                        }
-                        if ui.button(tr("Force Removal (Scan & Clean)", "Zorla kaldır (Tara ve temizle)")).clicked() {
-                            actions.push(UiAction::ForceRemove { id: app.id.clone() });
-                            ui.close_menu();
+                            if app.quiet_uninstall_string.is_some()
+                                && ui.button(tr("Quiet Uninstall", "Sessiz kaldır")).clicked()
+                            {
+                                actions.push(UiAction::Uninstall {
+                                    id: app.id.clone(),
+                                    quiet: true,
+                                });
+                                ui.close_menu();
+                            }
+                            if let Some(pm) = &app.pkg_manager {
+                                if ui
+                                    .button(format!("Uninstall via {} ({})", pm.label(), pm.package_id()))
+                                    .clicked()
+                                {
+                                    actions.push(UiAction::UninstallViaPkgMgr { id: app.id.clone() });
+                                    ui.close_menu();
+                                }
+                            }
+                            if app.modify_path.is_some() && ui.button(tr("Modify / Repair...", "Değiştir / Onar...")).clicked() {
+                                actions.push(UiAction::Modify { id: app.id.clone() });
+                                ui.close_menu();
+                            }
+                            if ui.button(tr("Force Removal (Scan & Clean)", "Zorla kaldır (Tara ve temizle)")).clicked() {
+                                actions.push(UiAction::ForceRemove { id: app.id.clone() });
+                                ui.close_menu();
+                            }
+                        } else {
+                            if ui.button(tr("Uninstall (Scan & Clean)...", "Kaldır (Tara ve temizle)...")).clicked() {
+                                actions.push(UiAction::ForceRemove { id: app.id.clone() });
+                                ui.close_menu();
+                            }
                         }
                         if app.registry_hive.is_some()
                             && app.registry_key_path.is_some()

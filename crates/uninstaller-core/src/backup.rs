@@ -63,6 +63,7 @@ pub fn list_backups() -> Vec<BackupFileInfo> {
 
 /// Restores a previously exported `.reg` backup via `reg.exe import`.
 pub fn restore_backup(path: &Path) -> CoreResult<()> {
+    let previous_path = crate::scanner::user_path();
     let status = Command::new("reg.exe")
         .arg("import")
         .arg(path)
@@ -71,6 +72,9 @@ pub fn restore_backup(path: &Path) -> CoreResult<()> {
             command: format!("reg.exe import {}", path.display()),
             reason: e.to_string(),
         })?;
+    if previous_path != crate::scanner::user_path() {
+        crate::scanner::broadcast_environment_change();
+    }
     if !status.success() {
         return Err(CoreError::Registry {
             path: path.display().to_string(),
@@ -96,6 +100,7 @@ pub fn backup_selected_registry_items(
 
     let mut content = String::from("Windows Registry Editor Version 5.00\r\n\r\n");
     let mut exported_keys = HashSet::new();
+    let mut exported_values = HashSet::new();
     for item in reg_items {
         let backup_error = || CoreError::Registry {
             path: item.display_path.clone(),
@@ -111,12 +116,19 @@ pub fn backup_selected_registry_items(
         let exported = match item.kind {
             LeftoverKind::RegistryKey => {
                 let dedup = format!("{}\\{}", hive.as_str(), subkey).to_ascii_lowercase();
-                !exported_keys.insert(dedup) || export_key_recursive(root, hive, subkey, 0, &mut content)
+                !exported_keys.insert(dedup)
+                    || export_key_recursive(root, hive, subkey, 0, &mut content)
             }
-            LeftoverKind::RegistryValue => {
-                item.reg_value_name.as_deref().is_some_and(|name|
-                    export_single_value(root, hive, subkey, name, &mut content)
-                )
+            LeftoverKind::RegistryValue | LeftoverKind::EnvironmentPath => {
+                item.reg_value_name.as_deref().is_some_and(|name| {
+                    let key = (
+                        hive.as_str(),
+                        subkey.to_ascii_lowercase(),
+                        name.to_ascii_lowercase(),
+                    );
+                    !exported_values.insert(key)
+                        || export_single_value(root, hive, subkey, name, &mut content)
+                })
             }
             _ => false,
         };
@@ -156,7 +168,7 @@ fn export_key_recursive(
     depth: usize,
     out: &mut String,
 ) -> bool {
-    if depth > MAX_EXPORT_DEPTH {
+    if depth > MAX_EXPORT_DEPTH || subkey.contains(['\0', '\r', '\n']) {
         return false;
     }
     let key_w = to_wide(subkey);
@@ -212,11 +224,21 @@ fn export_key_recursive(
                     continue;
                 }
             }
-            unsafe { let _ = RegCloseKey(hkey); }
+            unsafe {
+                let _ = RegCloseKey(hkey);
+            }
             return false;
         }
         idx += 1;
-        let val_name = String::from_utf16_lossy(&name_buf[..name_len as usize]);
+        let Some(val_name) = String::from_utf16(&name_buf[..name_len as usize])
+            .ok()
+            .filter(|name| !name.contains(['\0', '\r', '\n']))
+        else {
+            unsafe {
+                let _ = RegCloseKey(hkey);
+            }
+            return false;
+        };
         format_reg_value(&val_name, val_type, &data_buf[..data_len as usize], out);
     }
     out.push_str("\r\n");
@@ -244,10 +266,18 @@ fn export_key_recursive(
             break;
         }
         if status.is_err() {
-            unsafe { let _ = RegCloseKey(hkey); }
+            unsafe {
+                let _ = RegCloseKey(hkey);
+            }
             return false;
         }
-        child_names.push(String::from_utf16_lossy(&k_buf[..k_len as usize]));
+        let Ok(child) = String::from_utf16(&k_buf[..k_len as usize]) else {
+            unsafe {
+                let _ = RegCloseKey(hkey);
+            }
+            return false;
+        };
+        child_names.push(child);
     }
 
     unsafe {
@@ -271,6 +301,9 @@ fn export_single_value(
     target_val: &str,
     out: &mut String,
 ) -> bool {
+    if subkey.contains(['\0', '\r', '\n']) || target_val.contains(['\0', '\r', '\n']) {
+        return false;
+    }
     let key_w = to_wide(subkey);
     let mut hkey = HKEY::default();
     if unsafe {
@@ -347,11 +380,20 @@ fn format_reg_value(name: &str, val_type: REG_VALUE_TYPE, data: &[u8], out: &mut
                 .iter()
                 .map(|b| u16::from_le_bytes(*b))
                 .collect();
-            let len = units.iter().position(|&c| c == 0).unwrap_or(units.len());
-            let s = String::from_utf16_lossy(&units[..len]);
-            out.push('"');
-            out.push_str(&escape_reg_string(&s));
-            out.push_str("\"\r\n");
+            let string = units
+                .strip_suffix(&[0])
+                .and_then(|s| String::from_utf16(s).ok());
+            if let Some(s) =
+                string.filter(|s| data.len().is_multiple_of(2) && !s.contains(['\0', '\r', '\n']))
+            {
+                out.push('"');
+                out.push_str(&escape_reg_string(&s));
+                out.push_str("\"\r\n");
+            } else {
+                out.push_str("hex(1):");
+                append_hex_bytes(data, out);
+                out.push_str("\r\n");
+            }
         }
         REG_DWORD if data.len() >= 4 => {
             let v = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
@@ -391,6 +433,9 @@ fn append_hex_bytes(data: &[u8], out: &mut String) {
     for (i, b) in data.iter().enumerate() {
         if i > 0 {
             out.push(',');
+            if i % 24 == 0 {
+                out.push_str("\\\r\n  ");
+            }
         }
         out.push_str(&format!("{b:02x}"));
     }
@@ -411,5 +456,11 @@ mod tests {
         format_reg_value("Flags", REG_DWORD, &0x0000_002Au32.to_le_bytes(), &mut out);
         assert!(out.contains(r#""InstallDir"="C:\\Test\\App""#));
         assert!(out.contains(r#""Flags"=dword:0000002a"#));
+        let multiline: Vec<_> = "one\r\ntwo\0"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        format_reg_value("Config", REG_SZ, &multiline, &mut out);
+        assert!(out.contains(r#""Config"=hex(1):6f,00,6e,00,65,00,0d,00,0a,00"#));
     }
 }

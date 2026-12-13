@@ -12,9 +12,7 @@ use windows::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE,
     REG_OPTION_NON_VOLATILE, REG_SZ,
 };
-use windows::Win32::System::Threading::{
-    CreateMutexW, GetCurrentProcess, OpenProcessToken,
-};
+use windows::Win32::System::Threading::{CreateMutexW, GetCurrentProcess, OpenProcessToken};
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
@@ -211,10 +209,14 @@ pub fn open_uninstall_source(app: &AppEntry) -> CoreResult<()> {
             .find(|path| path.exists())
     });
     let path = msi_source.or_else(|| {
-        [app.uninstall_string.as_deref(), app.quiet_uninstall_string.as_deref()]
-            .into_iter().flatten()
-            .filter_map(crate::inventory::location::extract_executable_path)
-            .find(|path| path.is_absolute() && path.is_file())
+        [
+            app.uninstall_string.as_deref(),
+            app.quiet_uninstall_string.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .filter_map(crate::inventory::location::extract_executable_path)
+        .find(|path| path.is_absolute() && path.is_file())
     });
     let path = path.ok_or_else(|| CoreError::MissingUninstallCommand(app.display_name.clone()))?;
     open_in_explorer(&path)
@@ -285,26 +287,60 @@ pub fn export_html(apps: &[AppEntry], destination: &Path) -> CoreResult<()> {
 /// Opens a native Windows File Open dialog (`IFileOpenDialog`) filtered to `.exe` / `.msi`
 /// installers for the Install Monitor.
 pub fn pick_installer_file() -> Option<std::path::PathBuf> {
+    pick_path(
+        "Select Installer to Monitor",
+        Some(("Installers (*.exe; *.msi)", "*.exe;*.msi")),
+        false,
+    )
+}
+
+pub fn pick_target_file(title: &str) -> Option<std::path::PathBuf> {
+    pick_path(title, Some(("*.exe, *.lnk", "*.exe;*.lnk")), true)
+}
+
+pub fn pick_target_folder(title: &str) -> Option<std::path::PathBuf> {
+    pick_path(title, None, true)
+}
+
+fn pick_path(
+    title: &str,
+    filter: Option<(&str, &str)>,
+    preserve_links: bool,
+) -> Option<std::path::PathBuf> {
     use windows::Win32::System::Com::{
         CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_INPROC_SERVER,
         COINIT_APARTMENTTHREADED,
     };
     use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
-    use windows::Win32::UI::Shell::{FileOpenDialog, IFileOpenDialog, SIGDN_FILESYSPATH};
+    use windows::Win32::UI::Shell::{
+        FileOpenDialog, IFileOpenDialog, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM,
+        FOS_NODEREFERENCELINKS, FOS_PICKFOLDERS, SIGDN_FILESYSPATH,
+    };
 
     unsafe {
         let com_init = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
         let result = (|| {
             let dialog: IFileOpenDialog =
                 CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
-            let name_w = to_wide("Installers (*.exe; *.msi)");
-            let spec_w = to_wide("*.exe;*.msi");
-            let filters = [COMDLG_FILTERSPEC {
-                pszName: PCWSTR(name_w.as_ptr()),
-                pszSpec: PCWSTR(spec_w.as_ptr()),
-            }];
-            let _ = dialog.SetFileTypes(&filters);
-            let title_w = to_wide("Select Installer to Monitor");
+            let mut options = dialog.GetOptions().ok()? | FOS_FORCEFILESYSTEM;
+            if preserve_links {
+                options |= FOS_NODEREFERENCELINKS;
+            }
+            if let Some((name, spec)) = filter {
+                options |= FOS_FILEMUSTEXIST;
+                let name_w = to_wide(name);
+                let spec_w = to_wide(spec);
+                dialog
+                    .SetFileTypes(&[COMDLG_FILTERSPEC {
+                        pszName: PCWSTR(name_w.as_ptr()),
+                        pszSpec: PCWSTR(spec_w.as_ptr()),
+                    }])
+                    .ok()?;
+            } else {
+                options |= FOS_PICKFOLDERS;
+            }
+            dialog.SetOptions(options).ok()?;
+            let title_w = to_wide(title);
             let _ = dialog.SetTitle(PCWSTR(title_w.as_ptr()));
 
             dialog.Show(None).ok()?;
@@ -349,7 +385,9 @@ pub fn pick_html_report_file(name: &str) -> Option<std::path::PathBuf> {
             CoTaskMemFree(Some(value.0.cast()));
             path
         })();
-        if com_init { CoUninitialize(); }
+        if com_init {
+            CoUninitialize();
+        }
         result
     }
 }
@@ -366,9 +404,15 @@ pub fn export_leftovers_html(
         <h1>{}</h1><p>{} leftovers</p><table><thead><tr><th>Path</th><th>Type</th>\
         <th>Risk</th><th>Reason</th><th>Selected</th></tr></thead><tbody>", escape_html(name), items.len())?;
     for item in items {
-        writeln!(file, "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
-            escape_html(&item.display_path), item.kind.label(), item.risk.label(),
-            escape_html(&item.reason), if item.selected { "Yes" } else { "No" })?;
+        writeln!(
+            file,
+            "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+            escape_html(&item.display_path),
+            item.kind.label(),
+            item.risk.label(),
+            escape_html(&item.reason),
+            if item.selected { "Yes" } else { "No" }
+        )?;
     }
     writeln!(file, "</tbody></table></html>")?;
     Ok(())

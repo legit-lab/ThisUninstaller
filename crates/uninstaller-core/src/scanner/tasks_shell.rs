@@ -23,7 +23,10 @@ impl LeftoverScanner for TasksAndShellScanner {
             return;
         };
         let loc_norm = normalize_path_str(loc);
-        if loc_norm.len() <= 6 {
+        if !loc.is_absolute()
+            || loc_norm.len() <= 6
+            || crate::inventory::location::is_generic_or_protected_dir(loc)
+        {
             return;
         }
         let loc_prefix = format!("{loc_norm}\\");
@@ -51,7 +54,44 @@ fn scan_scheduled_tasks(loc_prefix: &str, ctx: &mut ScanContext<'_>) {
         return;
     }
 
+    let _scope = crate::winrt::WinRtScope::enter();
     walk_tasks_dir(&tasks_root, "", loc_prefix, 0, ctx);
+}
+
+// Removing a task also removes its other actions. Require exactly one direct executable.
+fn task_executable_matches(xml: &str, loc_prefix: &str) -> bool {
+    let Ok(doc) = crate::winrt::load_xml(xml) else {
+        return false;
+    };
+    let query = windows::core::HSTRING::from(
+        "/*[local-name()='Task' and count(*[local-name()='Actions']/*)=1]/*[local-name()='Actions']/*[local-name()='Exec']/*[local-name()='Command']",
+    );
+    doc.SelectSingleNode(&query)
+        .and_then(|node| node.InnerText())
+        .is_ok_and(|cmd| {
+            super::registry_traces::app_path_matches(
+                &cmd.to_string(),
+                loc_prefix.trim_end_matches('\\'),
+            )
+        })
+}
+
+#[test]
+fn tasks_with_unrelated_actions_or_arguments_require_review() {
+    let _scope = crate::winrt::WinRtScope::enter();
+    let prefix = r"c:\apps\editor\";
+    let action = r"<Exec><Command>C:\Apps\Editor\update.exe</Command></Exec>";
+    let matches = |actions: &str| {
+        task_executable_matches(
+            &format!(r#"<Task xmlns="urn:task"><Actions>{actions}</Actions></Task>"#),
+            prefix,
+        )
+    };
+    assert!(matches(action));
+    assert!(!matches(&format!("{action}<ComHandler/>")));
+    assert!(!matches(
+        r"<Exec><Command>other.exe</Command><Arguments>C:\Apps\Editor\update.exe</Arguments></Exec>"
+    ));
 }
 
 fn walk_tasks_dir(
@@ -88,8 +128,16 @@ fn walk_tasks_dir(
         }
 
         if let Some(xml) = read_task_xml(&path) {
-            let xml_lower = xml.replace('/', "\\").to_ascii_lowercase();
-            if xml_lower.contains(loc_prefix) {
+            let references_path = xml
+                .replace('/', "\\")
+                .to_ascii_lowercase()
+                .contains(loc_prefix);
+            // XML entities may encode part of the directory name.
+            if !references_path && !xml.contains('&') {
+                continue;
+            }
+            let owned = task_executable_matches(&xml, loc_prefix);
+            if owned || references_path {
                 ctx.push_item(LeftoverItem {
                     id: 0,
                     kind: LeftoverKind::ScheduledTask,
@@ -99,10 +147,20 @@ fn walk_tasks_dir(
                     reg_subkey: None,
                     reg_value_name: None,
                     task_name: Some(task_rel),
+                    env_path_entry: None,
                     size_bytes: None,
-                    reason: "Scheduled task executing binary inside install directory".into(),
-                    risk: RiskLevel::Safe,
-                    selected: true,
+                    reason: if owned {
+                        "Scheduled task executing binary inside install directory"
+                    } else {
+                        "Scheduled task references install directory"
+                    }
+                    .into(),
+                    risk: if owned {
+                        RiskLevel::Safe
+                    } else {
+                        RiskLevel::Uncertain
+                    },
+                    selected: owned,
                     adjudication: None,
                 });
             }
@@ -130,18 +188,18 @@ fn read_task_xml(path: &Path) -> Option<String> {
     }
 }
 
-fn scan_shell_extensions(loc_prefix: &str, ctx: &mut ScanContext<'_>) {
-    let handler_roots = [
-        r"SOFTWARE\Classes\*\shellex\ContextMenuHandlers",
-        r"SOFTWARE\Classes\Directory\shellex\ContextMenuHandlers",
-        r"SOFTWARE\Classes\Directory\Background\shellex\ContextMenuHandlers",
-        r"SOFTWARE\Classes\Folder\shellex\ContextMenuHandlers",
-        r"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\ShellIconOverlayIdentifiers",
-    ];
+pub(super) const HANDLER_ROOTS: &[&str] = &[
+    r"SOFTWARE\Classes\*\shellex\ContextMenuHandlers",
+    r"SOFTWARE\Classes\Directory\shellex\ContextMenuHandlers",
+    r"SOFTWARE\Classes\Directory\Background\shellex\ContextMenuHandlers",
+    r"SOFTWARE\Classes\Folder\shellex\ContextMenuHandlers",
+    r"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\ShellIconOverlayIdentifiers",
+];
 
+fn scan_shell_extensions(loc_prefix: &str, ctx: &mut ScanContext<'_>) {
     let mut matched_clsids = HashSet::new();
 
-    for root_path in handler_roots {
+    for &root_path in HANDLER_ROOTS {
         if ctx.is_cancelled() {
             return;
         }
@@ -151,14 +209,17 @@ fn scan_shell_extensions(loc_prefix: &str, ctx: &mut ScanContext<'_>) {
                 return;
             }
             let handler_key = format!(r"{root_path}\{handler_name}");
-            let Some(clsid) = read_default_reg_string(HKEY_LOCAL_MACHINE, &handler_key)
-                .filter(|s| s.starts_with('{') && s.ends_with('}'))
-            else {
+            let Some(clsid) = read_key_string(HKEY_LOCAL_MACHINE, &handler_key, "").filter(|s| {
+                s.len() == 38
+                    && s.starts_with('{')
+                    && s.ends_with('}')
+                    && crate::inventory::registry::msi_guid_to_compressed(s).is_some()
+            }) else {
                 continue;
             };
 
             let inproc_key = format!(r"SOFTWARE\Classes\CLSID\{clsid}\InprocServer32");
-            let Some(dll_path) = read_default_reg_string(HKEY_LOCAL_MACHINE, &inproc_key) else {
+            let Some(dll_path) = read_key_string(HKEY_LOCAL_MACHINE, &inproc_key, "") else {
                 continue;
             };
 
@@ -167,7 +228,10 @@ fn scan_shell_extensions(loc_prefix: &str, ctx: &mut ScanContext<'_>) {
                 .trim_matches('"')
                 .replace('/', "\\")
                 .to_ascii_lowercase();
-            if dll_norm.starts_with(loc_prefix) {
+            if dll_norm.starts_with(loc_prefix)
+                && !dll_norm.contains(r"\..\")
+                && dll_norm.ends_with(".dll")
+            {
                 ctx.push_item(LeftoverItem {
                     id: 0,
                     kind: LeftoverKind::RegistryKey,
@@ -177,6 +241,7 @@ fn scan_shell_extensions(loc_prefix: &str, ctx: &mut ScanContext<'_>) {
                     reg_subkey: Some(handler_key),
                     reg_value_name: None,
                     task_name: None,
+                    env_path_entry: None,
                     size_bytes: None,
                     reason: format!("Explorer shell extension handler ({handler_name})"),
                     risk: RiskLevel::Safe,
@@ -195,6 +260,7 @@ fn scan_shell_extensions(loc_prefix: &str, ctx: &mut ScanContext<'_>) {
                         reg_subkey: Some(clsid_key),
                         reg_value_name: None,
                         task_name: None,
+                        env_path_entry: None,
                         size_bytes: None,
                         reason: format!("Orphaned shell extension COM CLSID ({dll_path})"),
                         risk: RiskLevel::Uncertain,
@@ -207,7 +273,7 @@ fn scan_shell_extensions(loc_prefix: &str, ctx: &mut ScanContext<'_>) {
     }
 }
 
-fn read_default_reg_string(root: HKEY, subkey: &str) -> Option<String> {
+pub(super) fn read_key_string(root: HKEY, subkey: &str, name: &str) -> Option<String> {
     let w = to_wide(subkey);
     let mut hkey = HKEY::default();
     if unsafe {
@@ -223,7 +289,7 @@ fn read_default_reg_string(root: HKEY, subkey: &str) -> Option<String> {
     {
         return None;
     }
-    let val = read_reg_string(hkey, "");
+    let val = read_reg_string(hkey, name);
     unsafe {
         let _ = RegCloseKey(hkey);
     }

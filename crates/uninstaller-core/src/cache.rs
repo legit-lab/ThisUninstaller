@@ -9,7 +9,7 @@ use windows::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_REPLACE_EXISTING
 
 const CACHE_VERSION: u32 = 2;
 
-/// Cached per-application facts persisted across launches (modeled after `CUninstallCache`).
+/// Cached per-application facts persisted across launches.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CachedAppMetrics {
     pub size_bytes: Option<u64>,

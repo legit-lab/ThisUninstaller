@@ -81,7 +81,10 @@ impl JevAdjudicator {
 
         let response = agent
             .post(self.config.endpoint.trim())
-            .set("Authorization", &format!("Bearer {}", self.config.api_key.trim()))
+            .set(
+                "Authorization",
+                &format!("Bearer {}", self.config.api_key.trim()),
+            )
             .set("Content-Type", "application/json")
             .send_json(payload)
             .ok()?;
@@ -112,9 +115,15 @@ impl LeftoverAdjudicator for JevAdjudicator {
             }
 
             if let Some(info) = self.evaluate_candidate(app, item) {
-                item.risk = info.risk;
-                item.selected = info.risk == RiskLevel::Safe
-                    && info.belongs_probability >= threshold;
+                // A score cannot establish ownership of user data or shared registry references.
+                let require_review = item.risk != RiskLevel::Safe || item.env_path_entry.is_some();
+                item.risk = if require_review && info.risk == RiskLevel::Safe {
+                    RiskLevel::Uncertain
+                } else {
+                    info.risk
+                };
+                item.selected =
+                    item.risk == RiskLevel::Safe && info.belongs_probability >= threshold;
                 item.adjudication = Some(info);
             } else {
                 // Graceful per-item fallback to offline baseline.
@@ -152,7 +161,12 @@ fn parse_jev_response(body: &serde_json::Value) -> Option<AdjudicationInfo> {
 
     let risk_str = answers
         .get("deletion_risk")
-        .and_then(|v| v.get("choice").or_else(|| v.get("value")).and_then(|s| s.as_str()).or_else(|| v.as_str()))
+        .and_then(|v| {
+            v.get("choice")
+                .or_else(|| v.get("value"))
+                .and_then(|s| s.as_str())
+                .or_else(|| v.as_str())
+        })
         .unwrap_or("Uncertain");
 
     let risk = match risk_str {

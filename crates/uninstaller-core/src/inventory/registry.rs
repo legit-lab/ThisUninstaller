@@ -277,12 +277,24 @@ fn parse_uninstall_entry(
         msi_product_code,
         package_full_name: None,
         package_family_name: None,
+        package_apps: Vec::new(),
         pkg_manager: None,
         is_traced: false,
+        target_file: None,
+        source_shortcut: None,
     })
 }
 
 pub fn read_reg_string(hkey: HKEY, name: &str) -> Option<String> {
+    let (raw, kind) = read_raw_string(hkey, name)?;
+    Some(if kind == REG_EXPAND_SZ {
+        expand_env_vars(&raw)
+    } else {
+        raw
+    })
+}
+
+pub(crate) fn read_raw_string(hkey: HKEY, name: &str) -> Option<(String, REG_VALUE_TYPE)> {
     let name_w = to_wide(name);
     let mut val_type = REG_VALUE_TYPE::default();
     let mut byte_len = 0u32;
@@ -312,17 +324,16 @@ pub fn read_reg_string(hkey: HKEY, name: &str) -> Option<String> {
             Some(&mut byte_len),
         )
     };
-    if status.is_err() {
+    if status.is_err()
+        || !byte_len.is_multiple_of(2)
+        || (val_type != REG_SZ && val_type != REG_EXPAND_SZ)
+    {
         return None;
     }
-
-    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-    let raw = String::from_utf16_lossy(&buf[..len]);
-    if val_type == REG_EXPAND_SZ {
-        Some(expand_env_vars(&raw))
-    } else {
-        Some(raw)
-    }
+    let units = &buf[..byte_len as usize / 2];
+    let raw = String::from_utf16(units).ok()?;
+    let text = raw.trim_end_matches('\0');
+    (!text.contains('\0')).then(|| (text.to_owned(), val_type))
 }
 
 pub fn read_reg_dword(hkey: HKEY, name: &str) -> Option<u32> {
@@ -418,6 +429,7 @@ pub fn msi_guid_to_compressed(guid: &str) -> Option<String> {
     let clean = guid.trim().trim_start_matches('{').trim_end_matches('}');
     let parts: Vec<&str> = clean.split('-').collect();
     if parts.len() != 5
+        || !parts.iter().all(|part| part.bytes().all(|c| c.is_ascii_hexdigit()))
         || parts[0].len() != 8
         || parts[1].len() != 4
         || parts[2].len() != 4
@@ -445,7 +457,7 @@ pub fn msi_guid_to_compressed(guid: &str) -> Option<String> {
     Some(out)
 }
 
-fn expand_env_vars(input: &str) -> String {
+pub(crate) fn expand_env_vars(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut rest = input;
     while let Some(start) = rest.find('%') {

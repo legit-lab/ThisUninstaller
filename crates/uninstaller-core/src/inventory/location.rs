@@ -95,7 +95,7 @@ pub fn normalize_path_str(path: &Path) -> String {
     }
 }
 
-/// Multi-stage heuristic modeled on `CInstallLocationFinder::FindInstallLocation`:
+/// Checks installation paths in the following order.
 /// 1. Validate existing `InstallLocation`
 /// 2. Extract parent folder from `UninstallString` / `DisplayIcon`
 /// 3. Match subdirectories of standard install roots via normalized token / Levenshtein distance
@@ -170,7 +170,7 @@ pub fn find_by_command_string(cmd: &str) -> Option<PathBuf> {
     }
 }
 
-fn find_by_icon_location(icon_spec: &str) -> Option<PathBuf> {
+pub(super) fn find_by_icon_location(icon_spec: &str) -> Option<PathBuf> {
     let stripped = icon_spec
         .split(',')
         .next()

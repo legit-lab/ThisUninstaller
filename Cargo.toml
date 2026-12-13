@@ -6,12 +6,11 @@ members = [
 ]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 license = "GPL-3.0-or-later"
 authors = ["Legit Lab"]
 repository = "https://github.com/legit-lab/ThisUninstaller"
-homepage = "https://github.com/legit-lab/ThisUninstaller"
 
 [workspace.dependencies]
 crossbeam-channel = "0.5"
@@ -29,6 +28,7 @@ windows = { version = "0.58", features = [
     "Foundation_Collections",
     "Management_Deployment",
     "ApplicationModel",
+    "Data_Xml_Dom",
     "Storage",
     "Win32_Foundation",
     "Win32_Graphics_Gdi",

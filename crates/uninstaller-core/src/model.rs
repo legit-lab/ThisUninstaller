@@ -65,11 +65,12 @@ pub enum AppSource {
     DesktopWin32,
     DesktopMsi,
     StoreUwp,
+    Portable,
 }
 
 impl AppSource {
     pub fn is_desktop(self) -> bool {
-        matches!(self, Self::DesktopWin32 | Self::DesktopMsi)
+        matches!(self, Self::DesktopWin32 | Self::DesktopMsi | Self::Portable)
     }
 
     pub fn label(self) -> &'static str {
@@ -77,6 +78,7 @@ impl AppSource {
             Self::DesktopWin32 => "Win32",
             Self::DesktopMsi => "MSI",
             Self::StoreUwp => "Store",
+            Self::Portable => "Portable",
         }
     }
 }
@@ -111,15 +113,30 @@ pub struct AppEntry {
     pub package_full_name: Option<String>,
     /// Store package family name when `source == AppSource::StoreUwp`.
     pub package_family_name: Option<String>,
+    /// Application names in this package. Windows removes the entire package as one unit.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub package_apps: Vec<String>,
     /// Detected package manager ownership (Winget / Scoop / Chocolatey).
     #[serde(default)]
     pub pkg_manager: Option<PkgManager>,
     /// True if this app has a saved Install Monitor trace (`TracedInstallLog`).
     #[serde(default)]
     pub is_traced: bool,
+    /// Direct target executable when removing a standalone portable `.exe` that does not
+    /// own a dedicated install directory (e.g. dropped directly from Desktop/Downloads).
+    #[serde(default)]
+    pub target_file: Option<PathBuf>,
+    /// Originating `.lnk` shortcut path for Start Menu portable apps or dropped shortcuts.
+    #[serde(default)]
+    pub source_shortcut: Option<PathBuf>,
 }
 
 impl AppEntry {
+    pub fn matches_name(&self, query: &str) -> bool {
+        self.display_name.to_lowercase().contains(query)
+            || self.package_apps.iter().any(|name| name.to_lowercase().contains(query))
+    }
+
     /// Full human-readable registry path (e.g. `HKEY_LOCAL_MACHINE\SOFTWARE\...`).
     pub fn full_registry_path(&self) -> Option<String> {
         let hive = self.registry_hive?;
@@ -133,6 +150,19 @@ impl AppEntry {
         self.uninstall_string
             .as_deref()
             .is_some_and(|u| u.to_ascii_lowercase().contains("--uninstall-app-id="))
+    }
+
+    /// Returns `true` when the application exposes a native uninstaller (Win32/MSI/Store).
+    pub fn has_native_uninstaller(&self) -> bool {
+        self.source == AppSource::StoreUwp
+            || self
+                .uninstall_string
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+            || self
+                .quiet_uninstall_string
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
     }
 
     pub fn display_type_label(&self) -> &'static str {
@@ -152,6 +182,7 @@ pub enum LeftoverKind {
     Shortcut,
     RegistryKey,
     RegistryValue,
+    EnvironmentPath,
     ScheduledTask,
 }
 
@@ -161,7 +192,10 @@ impl LeftoverKind {
     }
 
     pub fn is_registry(self) -> bool {
-        matches!(self, Self::RegistryKey | Self::RegistryValue)
+        matches!(
+            self,
+            Self::RegistryKey | Self::RegistryValue | Self::EnvironmentPath
+        )
     }
 
     pub fn is_task(self) -> bool {
@@ -175,6 +209,7 @@ impl LeftoverKind {
             Self::Shortcut => "Shortcut",
             Self::RegistryKey => "Reg Key",
             Self::RegistryValue => "Reg Value",
+            Self::EnvironmentPath => "PATH",
             Self::ScheduledTask => "Task",
         }
     }
@@ -228,6 +263,9 @@ pub struct LeftoverItem {
     /// Task Scheduler path (e.g. `\MyApp\AutoUpdate`) when `kind == ScheduledTask`.
     #[serde(default)]
     pub task_name: Option<String>,
+    /// Exact semicolon-delimited PATH segment to remove when `kind == EnvironmentPath`.
+    #[serde(default)]
+    pub env_path_entry: Option<String>,
     pub size_bytes: Option<u64>,
     pub reason: String,
     pub risk: RiskLevel,

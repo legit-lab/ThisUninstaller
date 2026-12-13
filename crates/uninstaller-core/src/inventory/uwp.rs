@@ -1,37 +1,16 @@
 use crate::error::{CoreError, CoreResult};
 use crate::model::{AppEntry, AppSource};
+use crate::winrt::{activate, load_xml, WinRtScope};
 use std::path::PathBuf;
-use windows::core::HSTRING;
+use windows::core::{HSTRING, PCWSTR};
 use windows::Management::Deployment::PackageManager;
-use windows::Win32::System::WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED};
-
-/// RAII WinRT thread initializer (`COMInitHelper` equivalent).
-struct WinRtScope {
-    initialized: bool,
-}
-
-impl WinRtScope {
-    fn enter() -> Self {
-        let ok = unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.is_ok();
-        Self { initialized: ok }
-    }
-}
-
-impl Drop for WinRtScope {
-    fn drop(&mut self) {
-        if self.initialized {
-            unsafe {
-                RoUninitialize();
-            }
-        }
-    }
-}
+use windows::Win32::UI::Shell::SHLoadIndirectString;
 
 /// Enumerates installed Microsoft Store / UWP apps directly via native WinRT
 /// `Windows.Management.Deployment.PackageManager` — zero PowerShell process overhead.
 pub fn load_store_apps(include_system_components: bool) -> CoreResult<Vec<AppEntry>> {
     let _winrt = WinRtScope::enter();
-    let manager = PackageManager::new()?;
+    let manager = activate::<PackageManager>()?;
     let empty_sid = HSTRING::new();
     let packages = manager.FindPackagesByUserSecurityId(&empty_sid)?;
 
@@ -69,9 +48,10 @@ pub fn load_store_apps(include_system_components: bool) -> CoreResult<Vec<AppEnt
             .ok()
             .filter(|s| !s.trim().is_empty() && !s.starts_with("ms-resource:"));
 
-        let version = id_obj.Version().ok().map(|v| {
-            format!("{}.{}.{}.{}", v.Major, v.Minor, v.Build, v.Revision)
-        });
+        let version = id_obj
+            .Version()
+            .ok()
+            .map(|v| format!("{}.{}.{}.{}", v.Major, v.Minor, v.Build, v.Revision));
 
         let install_location = pkg
             .InstalledLocation()
@@ -91,6 +71,12 @@ pub fn load_store_apps(include_system_components: bool) -> CoreResult<Vec<AppEnt
             .as_deref()
             .and_then(folder_created_iso_date);
 
+        // The start-menu list omits hidden entries such as shell extensions and CLI tools.
+        let package_apps = install_location
+            .as_ref()
+            .and_then(|dir| std::fs::read_to_string(dir.join("AppxManifest.xml")).ok())
+            .and_then(|xml| manifest_names(&xml, &full_name).ok())
+            .unwrap_or_default();
         apps.push(AppEntry {
             id: format!("uwp:{}", full_name.to_ascii_lowercase()),
             display_name,
@@ -113,8 +99,11 @@ pub fn load_store_apps(include_system_components: bool) -> CoreResult<Vec<AppEnt
             msi_product_code: None,
             package_full_name: Some(full_name),
             package_family_name: Some(family_name),
+            package_apps,
             pkg_manager: None,
             is_traced: false,
+            target_file: None,
+            source_shortcut: None,
         });
     }
 
@@ -126,29 +115,103 @@ pub fn load_store_apps(include_system_components: bool) -> CoreResult<Vec<AppEnt
     Ok(apps)
 }
 
+fn manifest_names(xml: &str, full_name: &str) -> windows::core::Result<Vec<String>> {
+    let doc = load_xml(xml)?;
+    let nodes = doc.SelectNodes(&HSTRING::from(
+        "/*[local-name()='Package']/*[local-name()='Applications']/*[local-name()='Application']",
+    ))?;
+    let title = HSTRING::from("*[local-name()='VisualElements']/@DisplayName");
+    let id = HSTRING::from("@Id");
+    let mut names = Vec::new();
+    for node in nodes {
+        let attr = |path: &HSTRING| {
+            node.SelectSingleNode(path)
+                .and_then(|n| n.InnerText())
+                .ok()
+                .map(|value| value.to_string())
+                .filter(|s| !s.trim().is_empty())
+        };
+        if let Some(name) = attr(&title)
+            .and_then(|s| resolve_title(full_name, &s))
+            .or_else(|| attr(&id))
+        {
+            names.push(name);
+        }
+    }
+    Ok(names)
+}
+
+fn resolve_title(full_name: &str, title: &str) -> Option<String> {
+    let Some(key) = title.strip_prefix("ms-resource:") else {
+        return Some(title.to_owned());
+    };
+    let uri = if key.starts_with("//") {
+        title.to_owned()
+    } else if key.contains('/') {
+        format!("ms-resource:///{}", key.trim_start_matches('/'))
+    } else {
+        format!("ms-resource:///Resources/{key}")
+    };
+    let source = crate::shell::to_wide(format!("@{{{full_name}?{uri}}}"));
+    let mut buf = [0u16; 1024];
+    unsafe { SHLoadIndirectString(PCWSTR(source.as_ptr()), &mut buf, None) }.ok()?;
+    let len = buf.iter().position(|&c| c == 0)?;
+    (len > 0).then(|| String::from_utf16_lossy(&buf[..len]))
+}
+
+#[test]
+fn manifest_keeps_hidden_entries_and_repeated_names_without_reading_extensions() {
+    let _scope = WinRtScope::enter();
+    let xml = r#"<Package xmlns="urn:fixture" xmlns:uap="urn:uap"><Applications>
+          <Application Id="Main"><uap:VisualElements DisplayName="Sample"/></Application>
+          <Application Id="Shim"><uap:VisualElements AppListEntry="none" DisplayName="Sample"/></Application>
+          <Application Id="Tool"/></Applications><Extensions><Application Id="Other"/></Extensions></Package>"#;
+    assert_eq!(
+        manifest_names(xml, "fixture").unwrap(),
+        ["Sample", "Sample", "Tool"]
+    );
+    assert!(manifest_names("<!DOCTYPE Package><Package/>", "fixture").is_err());
+}
+
+/// Recheck the family, including newer versions installed since the inventory was loaded.
+pub(crate) fn family_installed(family: &str) -> CoreResult<bool> {
+    let _winrt = WinRtScope::enter();
+    let packages = activate::<PackageManager>()?.FindPackagesByUserSecurityId(&HSTRING::new())?;
+    for pkg in packages {
+        if pkg
+            .Id()?
+            .FamilyName()?
+            .to_string()
+            .eq_ignore_ascii_case(family)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Removes a Microsoft Store / UWP package natively via `PackageManager::RemovePackageAsync`.
 pub fn remove_store_app(package_full_name: &str) -> CoreResult<()> {
     let _winrt = WinRtScope::enter();
-    let manager = PackageManager::new()?;
+    let manager = activate::<PackageManager>()?;
     let full = HSTRING::from(package_full_name);
     let op = manager.RemovePackageAsync(&full)?;
     let result = op.get()?;
-    if let Ok(err) = result.ExtendedErrorCode() {
-        if err.is_err() {
-            let text = result
-                .ErrorText()
-                .map(|s| s.to_string())
-                .unwrap_or_else(|_| format!("HRESULT 0x{:08X}", err.0 as u32));
-            return Err(CoreError::ProcessLaunch {
-                command: format!("RemovePackageAsync({package_full_name})"),
-                reason: text,
-            });
-        }
+    let err = result.ExtendedErrorCode()?;
+    if err.is_err() {
+        let text = result
+            .ErrorText()
+            .map(|s| s.to_string())
+            .unwrap_or_else(|_| format!("HRESULT 0x{:08X}", err.0 as u32));
+        return Err(CoreError::ProcessLaunch {
+            command: format!("RemovePackageAsync({package_full_name})"),
+            reason: text,
+        });
     }
     Ok(())
 }
 
-fn folder_created_iso_date(path: &std::path::Path) -> Option<String> {
+pub(super) fn folder_created_iso_date(path: &std::path::Path) -> Option<String> {
     let meta = std::fs::metadata(path).ok()?;
     let time = meta.created().or_else(|_| meta.modified()).ok()?;
     let secs = time.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs();

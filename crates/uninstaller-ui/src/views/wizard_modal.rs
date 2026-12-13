@@ -31,6 +31,7 @@ pub enum WizardStage {
     Failed(String),
     UninstallFailed { errors: Vec<String>, succeeded: Vec<AppEntry>, failed: Vec<AppEntry> },
     ConfirmRemoveEntries(Vec<AppEntry>),
+    ConfirmTarget(Box<AppEntry>, std::path::PathBuf),
 }
 
 pub struct WizardState {
@@ -50,6 +51,7 @@ pub enum WizardAction {
     ForceAfterFailure,
     ScanSuccessful,
     ConfirmRemoveEntries,
+    ConfirmTarget,
     ExportLeftovers,
     Close,
 }
@@ -75,7 +77,7 @@ pub fn render_wizard_modal(
         WizardStage::Deleting { .. } => (450.0, 2),
         WizardStage::Done(_) => (490.0, 3),
         WizardStage::Failed(_) => (460.0, 3),
-        WizardStage::UninstallFailed { .. } | WizardStage::ConfirmRemoveEntries(_) => (520.0, 0),
+        WizardStage::UninstallFailed { .. } | WizardStage::ConfirmRemoveEntries(_) | WizardStage::ConfirmTarget(..) => (520.0, 0),
     };
 
     egui::Area::new(egui::Id::new("uninstall_wizard_modal"))
@@ -104,7 +106,7 @@ pub fn render_wizard_modal(
                         .show(ui, |ui| {
                             ui.set_width(width - 32.0);
                             ui.horizontal(|ui| {
-                                let header_title = format!("Uninstall Wizard — {}", wizard.app_name);
+                                let header_title = format!("{} — {}", tr("Uninstall Wizard", "Kaldırma sihirbazı"), wizard.app_name);
                                 ui.add(
                                     egui::Label::new(
                                         RichText::new(header_title)
@@ -427,17 +429,15 @@ pub fn render_wizard_modal(
                                         .show(ui, |ui| {
                                             ui.set_width(width - 54.0);
                                             ui.horizontal(|ui| {
-                                                let prefix = if *dry_preview {
-                                                    "Preview:"
-                                                } else {
-                                                    "Found"
-                                                };
+                                                let prefix = if *dry_preview { tr("Preview", "Önizleme") } else { tr("Review", "İncele") };
                                                 ui.label(
-                                                    RichText::new(format!(
-                                                        "{prefix} {} leftover items · {} reclaimable",
-                                                        items.len(),
+                                                    RichText::new(if selected_count == 0 {
+                                                        tr("Select items below to remove them.", "Silinecek öğeleri aşağıdan seçin.").into()
+                                                    } else { format!(
+                                                        "{prefix} · {selected_count}/{} {} · {}",
+                                                        items.len(), tr("selected", "seçili"),
                                                         format_bytes(selected_bytes)
-                                                    ))
+                                                    ) })
                                                     .size(11.5)
                                                     .color(palette.text_primary),
                                                 );
@@ -456,7 +456,7 @@ pub fn render_wizard_modal(
                                                                 .show(ui, |ui| {
                                                                     ui.label(
                                                                         RichText::new(
-                                                                            "✓ Auto .reg Backup Enabled",
+                                                                            tr("✓ Automatic .reg backup", "✓ Otomatik .reg yedeği"),
                                                                         )
                                                                         .size(10.5)
                                                                         .color(palette.success),
@@ -479,7 +479,7 @@ pub fn render_wizard_modal(
                                         .show(ui, |ui| {
                                             ui.set_width(width - 32.0);
                                             ScrollArea::vertical()
-                                                .max_height(252.0)
+                                                .max_height((ctx.screen_rect().height() - if blocking_processes.is_empty() { 195.0 } else { 240.0 }).clamp(110.0, 252.0))
                                                 .auto_shrink([false, false])
                                                 .show(ui, |ui| {
                                                     ui.spacing_mut().item_spacing.y = 0.0;
@@ -511,8 +511,8 @@ pub fn render_wizard_modal(
                                                         render_group_section(
                                                             ui,
                                                             &format!(
-                                                                "Files & Folders ({})",
-                                                                fs_indices.len()
+                                                                "{} ({})",
+                                                                tr("Files & Folders", "Dosya ve klasörler"), fs_indices.len()
                                                             ),
                                                             &format_bytes(fs_bytes),
                                                             &fs_indices,
@@ -525,8 +525,8 @@ pub fn render_wizard_modal(
                                                         render_group_section(
                                                             ui,
                                                             &format!(
-                                                                "Registry Keys & Startup ({})",
-                                                                reg_indices.len()
+                                                                "{} ({})",
+                                                                tr("Registry, Startup & PATH", "Kayıt defteri, başlangıç ve PATH"), reg_indices.len()
                                                             ),
                                                             "Registry",
                                                             &reg_indices,
@@ -647,6 +647,21 @@ pub fn render_wizard_modal(
                             });
                         }
 
+                        WizardStage::ConfirmTarget(app, path) => {
+                            modal_body(ui, width, |ui| {
+                                ui.strong(&app.display_name);
+                                ui.add_space(6.0);
+                                ui.label(path.display().to_string());
+                                ui.add_space(10.0);
+                                ui.label(tr("This target belongs to a registered program. Run its uninstaller and then scan for leftovers?", "Bu hedef kayıtlı bir programa ait. Programın kaldırıcısı çalıştırılıp kalıntılar taransın mı?"));
+                            });
+                            modal_footer(ui, width, palette, |ui| {
+                                ui.horizontal(|ui| {
+                                    if styled_secondary_btn(ui, tr("Cancel", "İptal"), palette).clicked() { action = WizardAction::Close; }
+                                    if styled_primary_btn(ui, tr("Run uninstaller", "Kaldırıcıyı çalıştır"), palette).clicked() { action = WizardAction::ConfirmTarget; }
+                                });
+                            });
+                        }
                         WizardStage::ConfirmRemoveEntries(apps) => {
                             modal_body(ui, width, |ui| {
                                 ui.label(tr("Remove these entries from the installed programs list? Applications and files are kept.", "Bu kayıtlar kurulu programlar listesinden kaldırılsın mı? Programlar ve dosyalar korunur."));
@@ -1015,7 +1030,7 @@ fn render_group_section(
         let size_text = item
             .size_bytes
             .map(format_bytes)
-            .unwrap_or_else(|| fallback_unit.to_string());
+            .unwrap_or_else(|| if item.env_path_entry.is_some() { "PATH" } else { fallback_unit }.to_string());
         let size_right = row_rect.right() - 10.0;
         ui.painter().text(
             Pos2::new(size_right, cy),

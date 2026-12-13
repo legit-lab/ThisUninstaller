@@ -12,8 +12,7 @@ use windows::Win32::Storage::FileSystem::{
 /// Maximum directory recursion depth to guard against pathological trees.
 const MAX_DEPTH: usize = 32;
 
-/// Fast recursive directory size calculator modeled on `CFindSizeJob::CalculateSize`
-/// (`FUN_00478360`), upgraded with `FindFirstFileExW(FindExInfoBasic, LARGE_FETCH)`.
+/// Calculates directory size recursively with `FindFirstFileExW(FindExInfoBasic, LARGE_FETCH)`.
 ///
 /// Skips `FILE_ATTRIBUTE_REPARSE_POINT` (junctions/symlinks) to prevent cycles and
 /// double counting, and polls `cancel` inside every directory loop.

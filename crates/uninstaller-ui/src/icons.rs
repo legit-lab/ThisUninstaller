@@ -115,6 +115,17 @@ pub fn paint_monitor_icon(painter: &Painter, center: Pos2, color: Color32) {
     painter.circle_filled(center, 2.0, color);
 }
 
+/// Crosshair / target picker icon for uninstalling any `.exe`, `.lnk`, or folder.
+pub fn paint_target_icon(painter: &Painter, center: Pos2, color: Color32) {
+    let s = Stroke::new(1.3_f32, color);
+    painter.circle_stroke(center, 4.1, s);
+    // Four short crosshair ticks
+    painter.line_segment([Pos2::new(center.x, center.y - 6.4), Pos2::new(center.x, center.y - 2.6)], s);
+    painter.line_segment([Pos2::new(center.x, center.y + 2.6), Pos2::new(center.x, center.y + 6.4)], s);
+    painter.line_segment([Pos2::new(center.x - 6.4, center.y), Pos2::new(center.x - 2.6, center.y)], s);
+    painter.line_segment([Pos2::new(center.x + 2.6, center.y), Pos2::new(center.x + 6.4, center.y)], s);
+}
+
 /// Export tray + upward arrow icon.
 pub fn paint_export_icon(painter: &Painter, center: Pos2, color: Color32) {
     let s = Stroke::new(1.3_f32, color);

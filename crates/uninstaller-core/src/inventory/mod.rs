@@ -1,5 +1,6 @@
 pub mod location;
 pub mod pkgmgr;
+pub(crate) mod portable;
 pub mod registry;
 pub mod shortcut;
 pub mod uwp;
@@ -9,13 +10,35 @@ use crate::error::CoreResult;
 use crate::model::{AppEntry, RegistryView};
 use std::collections::HashMap;
 
-/// Loads and deduplicates Desktop (Win32 + MSI) applications, annotating
-/// Winget/Scoop/Chocolatey ownership and Install Monitor traces.
+/// Use fresh, unfiltered ownership data, independent of cached or guessed UI locations.
+pub fn resolve_target(path: &std::path::Path) -> CoreResult<AppEntry> {
+    let registered = registry::load_registry_apps(true)?;
+    let store = load_store_inventory(true)?;
+    let known = registered.iter().chain(&store);
+    let discovered = portable::load_portable_apps(known.clone());
+    portable::resolve_target(path, known.chain(&discovered))
+}
+
+/// Loads and deduplicates Desktop (Win32 + MSI + unregistered Start Menu portable)
+/// applications, annotating Winget/Scoop/Chocolatey ownership and Install Monitor traces.
 pub fn load_desktop_inventory(include_system_components: bool) -> CoreResult<Vec<AppEntry>> {
-    let raw = registry::load_registry_apps(include_system_components)?;
+    let store = load_store_inventory(true).unwrap_or_default();
+    desktop_with_store(include_system_components, &store)
+}
+
+pub fn desktop_with_store(
+    include_system_components: bool,
+    store: &[AppEntry],
+) -> CoreResult<Vec<AppEntry>> {
+    let mut raw = registry::load_registry_apps(true)?;
+    let portable_apps = portable::load_portable_apps(raw.iter().chain(store));
+    if !include_system_components {
+        raw.retain(|app| !app.is_system_component && app.has_native_uninstaller());
+    }
     let mut deduped = deduplicate_apps(raw);
     pkgmgr::annotate_package_managers(&mut deduped);
     crate::monitor::annotate_traced_apps(&mut deduped);
+    deduped.extend(portable_apps);
     deduped.sort_by(|a, b| {
         a.display_name
             .to_ascii_lowercase()
@@ -29,8 +52,7 @@ pub fn load_store_inventory(include_system_components: bool) -> CoreResult<Vec<A
     uwp::load_store_apps(include_system_components)
 }
 
-/// Deduplicates colliding 64-bit / 32-bit / HKCU registry entries using richness scoring
-/// (modeled on `CUninstaller::WhichItemBetter`).
+/// Keeps the most complete entry when multiple registry views list the same application.
 pub fn deduplicate_apps(entries: Vec<AppEntry>) -> Vec<AppEntry> {
     let mut by_key: HashMap<String, AppEntry> = HashMap::with_capacity(entries.len());
 
@@ -115,8 +137,11 @@ mod tests {
             msi_product_code: None,
             package_full_name: None,
             package_family_name: None,
+            package_apps: Vec::new(),
             pkg_manager: None,
             is_traced: false,
+            target_file: None,
+            source_shortcut: None,
         }
     }
 
@@ -146,6 +171,9 @@ mod tests {
             store.len(),
             store_ms
         );
-        assert!(!desktop.is_empty(), "expected at least one installed desktop app");
+        assert!(
+            !desktop.is_empty(),
+            "expected at least one installed desktop app"
+        );
     }
 }

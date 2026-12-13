@@ -246,9 +246,13 @@ pub fn run_monitored_install(
             skip_wait: &no_skip,
             force_terminate_on_cancel: false,
         };
-        wait_for_process_and_children(pid, Some(process), &opts);
+        let waited = wait_for_process_and_children(pid, Some(process), &opts);
         unsafe {
             let _ = CloseHandle(process);
+        }
+        if let Err(error) = waited {
+            stop_watch.store(true, Ordering::Relaxed);
+            return Err(error.into());
         }
     }
 

@@ -42,8 +42,10 @@
 | Capability | How ThisUninstaller Does It |
 |---|---|
 | **Blazing-Fast Native Inventory** | Reads `HKLM` (64-bit &amp; WOW64 32-bit views) and `HKCU` directly via Win32 Registry APIs with versioned atomic caching and live `RegNotifyChangeKeyValue` updates. |
-| **Native Store / UWP Support** | Enumerates and removes Microsoft Store apps directly through WinRT `Windows.Management.Deployment.PackageManager` — **zero PowerShell spawning**. |
-| **Surgical Leftover Scanner** | Multi-stage scanner covering install folders, `%APPDATA%` / `%LOCALAPPDATA%` / `%PROGRAMDATA%`, `.lnk` shortcuts (`IShellLinkW`), Registry keys, `Run`/`Services`, Scheduled Tasks (`System32\Tasks`), and Shell Extensions — protected by strict OS-critical Registry exclusion guards. |
+| **Portable discovery** | The Desktop list includes unregistered apps with direct Start Menu shortcuts and matching app folders under `%LOCALAPPDATA%\Programs` or Program Files. Search for `portable` to filter them. |
+| **Remove by target** | Drop one `.exe`, direct `.lnk`, or app folder onto the window, or use the crosshair beside Refresh. Review individual files, shortcuts, data folders, registry keys and matching user `PATH` entries before cleanup. Registered apps prompt before launching their uninstaller. |
+| **Native Store / UWP Support** | Search by package or application name. Each package appears once and is removed as a unit through WinRT. `--list --store --json` includes manifest names in `package_apps`. |
+| **Leftover Scanner** | Checks install folders, application data, per-app folders under Documents and the user profile, shortcuts including Quick Launch and Send To, nested Registry keys and strings, App Paths, MSI references, startup entries, services, scheduled tasks, and shell extensions. Review-only matches start unchecked. |
 | **Smart Process-Tree Tracker &amp; Unlocker** | Captures pre-launch baseline PIDs so already-running apps/browsers (including Chromium/Brave/Edge PWAs) never cause hangs, tracks child/orphan uninstallers via `CreateToolhelp32Snapshot`, detects file-locking processes, and supports `MoveFileExW` delete-on-reboot. |
 | **Automatic `.reg` Backup &amp; One-Click Restore** | Exports every Registry subtree to standard UTF-16LE Windows `.reg` v5 files before deletion, with built-in restore right inside Settings. |
 | **Real-Time Install Monitor** | Captures Pre/Post snapshots + live `ReadDirectoryChangesW` watches while running any `.exe`/`.msi` setup, saving deterministic traces for 100% zero-residue removal later. |
@@ -116,6 +118,9 @@ The standalone release executable is output to `target\release\ThisUninstaller.e
 
 # Dry-run leftover scan for an application (read-only JSON output)
 .\ThisUninstaller.exe --scan "Discord" --json
+
+# Preview a target without launching it or deleting anything
+.\ThisUninstaller.exe --scan-path "$env:LOCALAPPDATA\Programs\ExampleApp" --json
 
 # Export the complete installed inventory to a standalone HTML report
 .\ThisUninstaller.exe --export installed-apps.html

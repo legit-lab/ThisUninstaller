@@ -1,4 +1,5 @@
-use crate::theme::{apply_theme, install_system_fonts, ThemeMode};
+use crate::language::text as tr;
+use crate::theme::{apply_theme, install_system_fonts, Palette, ThemeMode};
 use crate::views::app_table::{render_app_table, AppTableProps};
 use crate::views::detail_bar::{render_detail_bar, StatusBarProps};
 use crate::views::settings_modal::{
@@ -21,14 +22,14 @@ use uninstaller_core::cache::CachedAppMetrics;
 use uninstaller_core::{
     backups_dir, check_for_updates, delete_leftovers_cancellable,
     detect_distribution_channel, download_verify_and_apply_update, export_html,
-    find_blocking_processes, inventory, is_elevated, jump_to_registry, list_backups,
-    open_in_explorer, open_url, pick_installer_file, relaunch_elevated,
-    restore_backup, run_modifier, run_monitored_install,
-    run_uninstaller, scan_leftovers, spawn_enrichment, spawn_registry_watcher, terminate_processes,
-    uninstall_via_pkg_manager, AppEntry, AppId, BackupFileInfo, BlockingProcess, CleanupReport,
-    DeterministicAdjudicator, DistributionChannel, EnrichmentEvent, InventoryCache, JevAdjudicator,
-    LeftoverAdjudicator, LeftoverItem, ReleaseInfo, ScanProgress, TracedInstallLog,
-    UpdateCheckOutcome, CURRENT_VERSION,
+    find_blocking_processes, inventory, is_elevated,
+    jump_to_registry, list_backups, open_in_explorer, open_url, pick_installer_file,
+    pick_target_file, pick_target_folder, relaunch_elevated, resolve_target, restore_backup, run_modifier,
+    run_monitored_install, run_uninstaller, scan_leftovers, spawn_enrichment,
+    spawn_registry_watcher, terminate_processes, uninstall_via_pkg_manager, AppEntry, AppId,
+    BackupFileInfo, BlockingProcess, CleanupReport, DeterministicAdjudicator, DistributionChannel,
+    EnrichmentEvent, InventoryCache, JevAdjudicator, LeftoverAdjudicator, LeftoverItem,
+    ReleaseInfo, ScanProgress, TracedInstallLog, UpdateCheckOutcome, CURRENT_VERSION,
 };
 use uninstaller_core::shell::{export_leftovers_html, open_uninstall_source, pick_html_report_file};
 use uninstaller_core::scanner::remove_uninstall_entries;
@@ -40,6 +41,7 @@ enum InventoryMsg {
 }
 
 enum WizardMsg {
+    TargetResolved(Box<AppEntry>, std::path::PathBuf),
     UninstallerStep(String),
     UninstallerDone,
     ScanProgress(ScanProgress),
@@ -194,34 +196,24 @@ impl UninstallerApp {
         self.inventory_rx = Some(rx);
         let include_sys = self.settings.show_system_components;
 
-        let tx_desktop = tx.clone();
-        let ctx_d = ctx.clone();
         std::thread::Builder::new()
-            .name("load-desktop-inv".into())
+            .name("load-inventory".into())
             .spawn(move || {
-                match inventory::load_desktop_inventory(include_sys) {
-                    Ok(apps) => {
-                        let _ = tx_desktop.send(InventoryMsg::DesktopLoaded(apps));
-                    }
-                    Err(e) => {
-                        let _ = tx_desktop.send(InventoryMsg::Error(e.to_string()));
-                    }
+                let store = inventory::load_store_inventory(true);
+                let desktop = inventory::desktop_with_store(
+                    include_sys,
+                    store.as_deref().unwrap_or_default(),
+                );
+                if let Ok(mut apps) = store {
+                    apps.retain(|app| include_sys || !app.is_system_component);
+                    let _ = tx.send(InventoryMsg::StoreLoaded(apps));
+                } else if let Err(e) = store {
+                    let _ = tx.send(InventoryMsg::Error(e.to_string()));
                 }
-                ctx_d.request_repaint();
-            })
-            .ok();
-
-        std::thread::Builder::new()
-            .name("load-store-inv".into())
-            .spawn(move || {
-                match inventory::load_store_inventory(include_sys) {
-                    Ok(apps) => {
-                        let _ = tx.send(InventoryMsg::StoreLoaded(apps));
-                    }
-                    Err(e) => {
-                        let _ = tx.send(InventoryMsg::Error(e.to_string()));
-                    }
-                }
+                let _ = tx.send(match desktop {
+                    Ok(apps) => InventoryMsg::DesktopLoaded(apps),
+                    Err(e) => InventoryMsg::Error(e.to_string()),
+                });
                 ctx.request_repaint();
             })
             .ok();
@@ -379,6 +371,16 @@ impl UninstallerApp {
                 let mut should_reload = false;
                 if let Some(wizard) = &mut self.wizard {
                     match msg {
+                        WizardMsg::TargetResolved(app, path) => {
+                            if app.has_native_uninstaller() {
+                                wizard.app_name = app.display_name.clone();
+                                wizard.stage = WizardStage::ConfirmTarget(app, path);
+                            } else {
+                                self.launch_wizard_flow(
+                                    vec![*app], false, false, false, false, ctx.clone(),
+                                );
+                            }
+                        }
                         WizardMsg::UninstallerStep(detail) => {
                             wizard.stage = WizardStage::RunningUninstaller { detail };
                         }
@@ -423,7 +425,7 @@ impl UninstallerApp {
                         }
                         WizardMsg::Failed(err) => {
                             wizard.stage = WizardStage::Failed(err);
-                            should_reload = true;
+                            should_reload = wizard.was_mutating;
                         }
                         WizardMsg::UninstallFailed { errors, succeeded, failed } => {
                             wizard.stage = WizardStage::UninstallFailed { errors, succeeded, failed };
@@ -536,12 +538,15 @@ impl UninstallerApp {
             format!("Batch Uninstall ({} programs)", apps.len())
         };
 
+        let has_any_native = apps.iter().any(|a| a.has_native_uninstaller());
+        let effective_run_native = run_native_uninstall && has_any_native;
+
         let (tx, rx) = unbounded();
         self.wizard_rx = Some(rx);
         self.wizard = Some(WizardState {
             app_name: title,
-            was_mutating: !dry_preview,
-            stage: if run_native_uninstall {
+            was_mutating: effective_run_native,
+            stage: if effective_run_native {
                 WizardStage::RunningUninstaller {
                     detail: format!("Uninstalling {}...", apps[0].display_name),
                 }
@@ -558,13 +563,17 @@ impl UninstallerApp {
         std::thread::Builder::new()
             .name("uninstall-wizard".into())
             .spawn(move || {
-                if run_native_uninstall {
+                if effective_run_native {
                     let mut succeeded = Vec::new();
                     let mut failed = Vec::new();
                     let mut errors = Vec::new();
                     for (idx, app) in apps.iter().enumerate() {
                         if cancel.load(AtomicOrdering::Relaxed) {
                             return;
+                        }
+                        if !app.has_native_uninstaller() {
+                            succeeded.push(app.clone());
+                            continue;
                         }
                         let step = if apps.len() > 1 {
                             format!(
@@ -702,6 +711,31 @@ impl UninstallerApp {
             .ok();
     }
 
+    fn launch_target_path(&mut self, path: std::path::PathBuf, ctx: egui::Context) {
+        let (tx, rx) = unbounded();
+        self.wizard_rx = Some(rx);
+        self.wizard_cancel = Arc::new(AtomicBool::new(false));
+        self.wizard = Some(WizardState {
+            app_name: tr("Select a target", "Hedef seç").into(),
+            was_mutating: false,
+            stage: WizardStage::Scanning {
+                percent: 1,
+                message: tr(
+                    "Checking installed applications…",
+                    "Yüklü uygulamalar denetleniyor…",
+                ).into(),
+            },
+        });
+        std::thread::spawn(move || {
+            let message = match resolve_target(&path) {
+                Ok(app) => WizardMsg::TargetResolved(Box::new(app), path),
+                Err(error) => WizardMsg::Failed(error.to_string()),
+            };
+            let _ = tx.send(message);
+            ctx.request_repaint();
+        });
+    }
+
     fn execute_delete(&mut self, ctx: egui::Context) {
         let (label, items) = match &self.wizard {
             Some(WizardState {
@@ -738,6 +772,9 @@ impl UninstallerApp {
         ctx: &egui::Context,
     ) {
         for action in actions {
+            if self.wizard.is_some() || self.show_settings {
+                break;
+            }
             match action {
                 UiAction::SwitchTab(tab) => {
                     self.active_tab = tab;
@@ -749,6 +786,24 @@ impl UninstallerApp {
                 }
                 UiAction::MonitorInstall => {
                     self.launch_install_monitor(ctx.clone());
+                }
+                UiAction::PickTargetFile => {
+                    if let Some(path) = pick_target_file(tr(
+                        "Select application or shortcut",
+                        "Uygulama veya kısayol seç",
+                    )) {
+                        self.launch_target_path(path, ctx.clone());
+                    }
+                }
+                UiAction::PickTargetFolder => {
+                    if let Some(path) =
+                        pick_target_folder(tr("Select application folder", "Uygulama klasörü seç"))
+                    {
+                        self.launch_target_path(path, ctx.clone());
+                    }
+                }
+                UiAction::UninstallTargetPath(path) => {
+                    self.launch_target_path(path, ctx.clone());
                 }
                 UiAction::ExportHtml => {
                     let Some(dest) = pick_html_report_file("installed_programs.html") else { continue; };
@@ -849,7 +904,8 @@ impl UninstallerApp {
                 }
                 UiAction::Uninstall { id, quiet } => {
                     if let Some(app) = self.find_app(&id).cloned() {
-                        self.launch_wizard_flow(vec![app], true, quiet, false, false, ctx.clone());
+                        let run_native = app.has_native_uninstaller();
+                        self.launch_wizard_flow(vec![app], run_native, quiet, false, false, ctx.clone());
                     }
                 }
                 UiAction::UninstallViaPkgMgr { id } => {
@@ -958,7 +1014,7 @@ impl UninstallerApp {
             ActiveTab::Desktop => &self.desktop_apps,
             ActiveTab::Store => &self.store_apps,
         };
-        let q = self.search_query.trim().to_ascii_lowercase();
+        let q = self.search_query.trim().to_lowercase();
 
         let mut indices: Vec<usize> = list
             .iter()
@@ -967,10 +1023,11 @@ impl UninstallerApp {
                 if q.is_empty() {
                     return true;
                 }
-                a.display_name.to_ascii_lowercase().contains(&q)
+                a.matches_name(&q)
+                    || (a.source == uninstaller_core::AppSource::Portable && q == "portable")
                     || a.publisher
                         .as_deref()
-                        .is_some_and(|p| p.to_ascii_lowercase().contains(&q))
+                        .is_some_and(|p| p.to_lowercase().contains(&q))
             })
             .map(|(i, _)| i)
             .collect();
@@ -1029,6 +1086,59 @@ impl UninstallerApp {
     }
 }
 
+fn render_drop_overlay(ctx: &egui::Context, palette: &Palette) {
+    let screen = ctx.screen_rect();
+    let body = egui::Rect::from_min_max(
+        egui::Pos2::new(screen.left(), screen.top() + TITLEBAR_HEIGHT),
+        screen.max,
+    );
+    egui::Area::new(egui::Id::new("drag_drop_target_overlay"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(body.min)
+        .interactable(false)
+        .show(ctx, |ui| {
+            ui.allocate_exact_size(body.size(), egui::Sense::hover());
+            let p = ui.painter();
+            let scrim = egui::Color32::from_rgba_unmultiplied(
+                palette.bg_canvas.r(),
+                palette.bg_canvas.g(),
+                palette.bg_canvas.b(),
+                220,
+            );
+            p.rect_filled(body, egui::CornerRadius::ZERO, scrim);
+            let card = egui::Rect::from_center_size(body.center(), egui::Vec2::new(370.0, 128.0));
+            p.rect_filled(card, egui::CornerRadius::same(10), palette.bg_chrome);
+            p.rect_stroke(
+                card,
+                egui::CornerRadius::same(10),
+                egui::Stroke::new(1.5_f32, palette.accent),
+                egui::StrokeKind::Inside,
+            );
+            crate::icons::paint_target_icon(
+                p,
+                egui::Pos2::new(card.center().x, card.top() + 34.0),
+                palette.accent,
+            );
+            p.text(
+                egui::Pos2::new(card.center().x, card.top() + 68.0),
+                egui::Align2::CENTER_CENTER,
+                tr("Drop to review removal", "Kaldırma işlemini incelemek için bırak"),
+                egui::FontId::proportional(14.0),
+                palette.text_primary,
+            );
+            p.text(
+                egui::Pos2::new(card.center().x, card.top() + 92.0),
+                egui::Align2::CENTER_CENTER,
+                tr(
+                    "Accepts .exe, .lnk shortcuts, or application folders",
+                    ".exe, .lnk kısayolları veya uygulama klasörleri desteklenir",
+                ),
+                egui::FontId::proportional(11.5),
+                palette.text_secondary,
+            );
+        });
+}
+
 fn recent_app_ids<'a>(previous: &[AppEntry], current: impl Iterator<Item = &'a AppEntry>) -> HashSet<AppId> {
     let previous: HashMap<_, _> = previous.iter().map(|app| (&app.id, app)).collect();
     current.filter(|app| previous.get(&app.id).is_none_or(|old|
@@ -1078,8 +1188,24 @@ impl eframe::App for UninstallerApp {
         let mut actions = Vec::new();
         let modal_open = self.wizard.is_some() || self.show_settings;
         let wants_keyboard_input = ctx.wants_keyboard_input();
+        let mut is_dragging_files = false;
 
         ctx.input(|i| {
+            if !modal_open {
+                is_dragging_files = !i.raw.hovered_files.is_empty();
+                match i.raw.dropped_files.as_slice() {
+                    [egui::DroppedFile { path: Some(path), .. }] => {
+                        actions.push(UiAction::UninstallTargetPath(path.clone()));
+                    }
+                    [] => {}
+                    _ => {
+                        self.status_notice = Some(tr(
+                            "Drop one local target at a time.",
+                            "Tek seferde bir yerel hedef bırakın.",
+                        ).into());
+                    }
+                }
+            }
             if !modal_open && i.modifiers.ctrl && i.key_pressed(egui::Key::Tab) {
                 actions.push(UiAction::SwitchTab(match self.active_tab {
                     ActiveTab::Desktop => ActiveTab::Store,
@@ -1316,6 +1442,12 @@ impl eframe::App for UninstallerApp {
                         self.launch_wizard_flow(apps, false, false, false, false, ctx.clone());
                     }
                 }
+                WizardAction::ConfirmTarget => {
+                    if let WizardStage::ConfirmTarget(app, _) = &wizard.stage {
+                        let app = app.as_ref().clone();
+                        self.launch_wizard_flow(vec![app], true, false, false, false, ctx.clone());
+                    }
+                }
                 WizardAction::ConfirmRemoveEntries => {
                     if let WizardStage::ConfirmRemoveEntries(apps) = &wizard.stage {
                         let apps = apps.clone();
@@ -1416,6 +1548,10 @@ impl eframe::App for UninstallerApp {
                 }
                 SettingsAction::None => {}
             }
+        }
+
+        if is_dragging_files && !modal_open {
+            render_drop_overlay(ctx, &palette);
         }
 
         paint_frame_and_handle_resize(ctx, &palette);

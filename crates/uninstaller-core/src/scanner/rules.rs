@@ -1,4 +1,6 @@
-use crate::inventory::location::{is_generic_or_protected_dir, normalize_app_token, normalize_path_str};
+use crate::inventory::location::{
+    is_generic_or_protected_dir, normalize_app_token, normalize_path_str,
+};
 use crate::inventory::registry::read_reg_string;
 use crate::jobs::size::calculate_dir_size;
 use crate::model::{AppEntry, LeftoverItem, LeftoverKind, RegistryHive, RiskLevel};
@@ -10,7 +12,7 @@ use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::Foundation::ERROR_NO_MORE_ITEMS;
 use windows::Win32::System::Registry::{
     RegCloseKey, RegEnumValueW, RegOpenKeyExW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE,
-    KEY_READ, KEY_WOW64_32KEY, KEY_WOW64_64KEY,
+    KEY_READ, KEY_WOW64_64KEY,
 };
 
 /// Scans Windows startup entries (`CurrentVersion\Run` / `RunOnce`) and Windows
@@ -24,53 +26,48 @@ impl LeftoverScanner for StartupAndServicesScanner {
             return;
         };
         let loc_norm = normalize_path_str(loc);
-        if loc_norm.len() <= 6 {
+        if !loc.is_absolute() || loc_norm.len() <= 6 || is_generic_or_protected_dir(loc) {
             return;
         }
         let loc_prefix = format!("{loc_norm}\\");
 
-        ctx.report(ScanProgress::new(92, "Checking startup entries and services..."));
+        ctx.report(ScanProgress::new(
+            92,
+            "Checking startup entries and services...",
+        ));
         if ctx.is_cancelled() {
             return;
         }
 
-        let run_keys: &[(RegistryHive, HKEY, &str, windows::Win32::System::Registry::REG_SAM_FLAGS)] = &[
-            (
-                RegistryHive::Hkcu,
-                HKEY_CURRENT_USER,
-                r"Software\Microsoft\Windows\CurrentVersion\Run",
-                KEY_READ,
-            ),
-            (
-                RegistryHive::Hkcu,
-                HKEY_CURRENT_USER,
-                r"Software\Microsoft\Windows\CurrentVersion\RunOnce",
-                KEY_READ,
-            ),
-            (
-                RegistryHive::Hklm,
-                HKEY_LOCAL_MACHINE,
-                r"SOFTWARE\Microsoft\Windows\CurrentVersion\Run",
-                KEY_READ | KEY_WOW64_64KEY,
-            ),
-            (
-                RegistryHive::Hklm,
-                HKEY_LOCAL_MACHINE,
-                r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Run",
-                KEY_READ | KEY_WOW64_32KEY,
-            ),
-        ];
-
-        for &(hive, root, subkey, sam) in run_keys {
-            if ctx.is_cancelled() {
-                return;
+        for (hive, root) in [
+            (RegistryHive::Hkcu, HKEY_CURRENT_USER),
+            (RegistryHive::Hklm, HKEY_LOCAL_MACHINE),
+        ] {
+            for base in ["SOFTWARE", r"SOFTWARE\WOW6432Node"] {
+                for leaf in ["Run", "RunOnce"] {
+                    if ctx.is_cancelled() {
+                        return;
+                    }
+                    let subkey = format!(r"{base}\Microsoft\Windows\CurrentVersion\{leaf}");
+                    scan_run_key(
+                        hive,
+                        root,
+                        &subkey,
+                        KEY_READ | KEY_WOW64_64KEY,
+                        &loc_prefix,
+                        ctx,
+                    );
+                }
             }
-            scan_run_key(hive, root, subkey, sam, &loc_prefix, ctx);
         }
 
         // Check HKLM\SYSTEM\CurrentControlSet\Services for services pointing into InstallLocation.
         let services_root = r"SYSTEM\CurrentControlSet\Services";
-        for svc_name in enum_subkeys(HKEY_LOCAL_MACHINE, services_root, KEY_READ | KEY_WOW64_64KEY) {
+        for svc_name in enum_subkeys(
+            HKEY_LOCAL_MACHINE,
+            services_root,
+            KEY_READ | KEY_WOW64_64KEY,
+        ) {
             if ctx.is_cancelled() {
                 return;
             }
@@ -107,8 +104,11 @@ impl LeftoverScanner for StartupAndServicesScanner {
                         reg_subkey: Some(svc_key),
                         reg_value_name: None,
                         task_name: None,
+                        env_path_entry: None,
                         size_bytes: None,
-                        reason: format!("Windows service referencing install directory ({svc_name})"),
+                        reason: format!(
+                            "Windows service referencing install directory ({svc_name})"
+                        ),
                         risk: RiskLevel::Uncertain,
                         selected: false,
                         adjudication: None,
@@ -116,7 +116,69 @@ impl LeftoverScanner for StartupAndServicesScanner {
                 }
             }
         }
+        if !ctx.is_cancelled()
+            && app.source == crate::model::AppSource::Portable
+            && !is_generic_or_protected_dir(loc)
+        {
+            scan_environment_path(&loc_norm, ctx);
+        }
     }
+}
+
+fn scan_environment_path(loc: &str, ctx: &mut ScanContext<'_>) {
+    use crate::inventory::registry::expand_env_vars;
+    let Some(raw) = super::user_path() else {
+        return;
+    };
+    let bin = format!(r"{loc}\bin");
+    let mut seen = std::collections::HashSet::new();
+    for segment in super::path_segments(&raw)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let expanded = expand_env_vars(segment);
+        let path = normalize_path_str(std::path::Path::new(&expanded));
+        if (path == loc || path == bin) && seen.insert(super::normalize_path_segment(segment)) {
+            ctx.push_item(LeftoverItem {
+                id: 0,
+                kind: LeftoverKind::EnvironmentPath,
+                display_path: format!(r"HKCU\Environment\Path → {segment}"),
+                fs_path: None,
+                reg_hive: Some(RegistryHive::Hkcu),
+                reg_subkey: Some("Environment".into()),
+                reg_value_name: Some("Path".into()),
+                task_name: None,
+                env_path_entry: Some(segment.to_owned()),
+                size_bytes: None,
+                reason: "Remove only this directory from the user PATH".into(),
+                risk: RiskLevel::Uncertain,
+                selected: false,
+                adjudication: None,
+            });
+        }
+    }
+}
+
+fn startup_executable_matches(command: &str, loc_prefix: &str) -> bool {
+    let (exe, _) = crate::process::split_command_line(command);
+    super::registry_traces::app_path_matches(&exe, loc_prefix.trim_end_matches('\\'))
+}
+
+#[test]
+fn startup_path_in_arguments_is_not_proof_of_ownership() {
+    let prefix = r"c:\apps\editor\";
+    assert!(startup_executable_matches(
+        r#""C:\Apps\Editor\main.exe" --silent"#,
+        prefix
+    ));
+    assert!(!startup_executable_matches(
+        r#"other.exe "C:\Apps\Editor\main.exe""#,
+        prefix
+    ));
+    assert!(!startup_executable_matches(
+        r"C:\Apps\Editor\..\other.exe",
+        prefix
+    ));
 }
 
 fn scan_run_key(
@@ -134,7 +196,7 @@ fn scan_run_key(
     }
 
     let mut idx = 0u32;
-    let mut name_buf = vec![0u16; 260];
+    let mut name_buf = vec![0u16; 16384];
     loop {
         if ctx.is_cancelled() {
             break;
@@ -153,16 +215,14 @@ fn scan_run_key(
             )
         };
         idx += 1;
-        if status == ERROR_NO_MORE_ITEMS {
+        if status == ERROR_NO_MORE_ITEMS || status.is_err() {
             break;
-        }
-        if status.is_err() {
-            continue;
         }
         let val_name = String::from_utf16_lossy(&name_buf[..name_len as usize]);
         if let Some(val_data) = read_reg_string(hkey, &val_name) {
             let data_norm = val_data.replace('/', "\\").to_ascii_lowercase();
             if data_norm.contains(loc_prefix) {
+                let owned = startup_executable_matches(&val_data, loc_prefix);
                 ctx.push_item(LeftoverItem {
                     id: 0,
                     kind: LeftoverKind::RegistryValue,
@@ -172,10 +232,15 @@ fn scan_run_key(
                     reg_subkey: Some(subkey.to_string()),
                     reg_value_name: Some(val_name),
                     task_name: None,
+                    env_path_entry: None,
                     size_bytes: None,
                     reason: "Startup autorun entry referencing install directory".into(),
-                    risk: RiskLevel::Safe,
-                    selected: true,
+                    risk: if owned {
+                        RiskLevel::Safe
+                    } else {
+                        RiskLevel::Uncertain
+                    },
+                    selected: owned,
                     adjudication: None,
                 });
             }
@@ -192,61 +257,117 @@ struct CustomRule {
     extra_dirs: &'static [(&'static str, &'static str, RiskLevel, &'static str)],
 }
 
-/// Curated application-specific leftover rules modeled on `CScannerCustomRules`
-/// for popular apps whose caches/data live under non-obvious paths.
+/// Application-specific cache and data paths that name matching can miss.
 const CUSTOM_RULES: &[CustomRule] = &[
     CustomRule {
         app_tokens: &["visualstudiocode", "microsoftvisualstudiocode"],
         extra_dirs: &[
-            ("APPDATA", "Code", RiskLevel::Uncertain, "VS Code user settings & cache"),
-            ("USERPROFILE", ".vscode", RiskLevel::Uncertain, "VS Code extensions directory"),
+            (
+                "APPDATA",
+                "Code",
+                RiskLevel::Uncertain,
+                "VS Code user settings & cache",
+            ),
+            (
+                "USERPROFILE",
+                ".vscode",
+                RiskLevel::Uncertain,
+                "VS Code extensions directory",
+            ),
         ],
     },
     CustomRule {
         app_tokens: &["discord"],
         extra_dirs: &[
-            ("LOCALAPPDATA", "Discord", RiskLevel::Safe, "Discord application binaries & cache"),
-            ("APPDATA", "discord", RiskLevel::Safe, "Discord user cache & local storage"),
-            ("LOCALAPPDATA", "SquirrelTemp", RiskLevel::Uncertain, "Squirrel updater temp directory"),
+            (
+                "LOCALAPPDATA",
+                "Discord",
+                RiskLevel::Safe,
+                "Discord application binaries & cache",
+            ),
+            (
+                "APPDATA",
+                "discord",
+                RiskLevel::Safe,
+                "Discord user cache & local storage",
+            ),
+            (
+                "LOCALAPPDATA",
+                "SquirrelTemp",
+                RiskLevel::Uncertain,
+                "Squirrel updater temp directory",
+            ),
         ],
     },
     CustomRule {
         app_tokens: &["spotify"],
         extra_dirs: &[
-            ("LOCALAPPDATA", "Spotify", RiskLevel::Safe, "Spotify offline cache"),
-            ("APPDATA", "Spotify", RiskLevel::Safe, "Spotify user configuration"),
+            (
+                "LOCALAPPDATA",
+                "Spotify",
+                RiskLevel::Safe,
+                "Spotify offline cache",
+            ),
+            (
+                "APPDATA",
+                "Spotify",
+                RiskLevel::Safe,
+                "Spotify user configuration",
+            ),
         ],
     },
     CustomRule {
         app_tokens: &["telegramdesktop", "telegram"],
-        extra_dirs: &[
-            ("APPDATA", "Telegram Desktop", RiskLevel::Uncertain, "Telegram Desktop session & media cache"),
-        ],
+        extra_dirs: &[(
+            "APPDATA",
+            "Telegram Desktop",
+            RiskLevel::Uncertain,
+            "Telegram Desktop session & media cache",
+        )],
     },
     CustomRule {
         app_tokens: &["googlechrome"],
-        extra_dirs: &[
-            ("LOCALAPPDATA", r"Google\Chrome", RiskLevel::Uncertain, "Chrome user profiles & cache"),
-        ],
+        extra_dirs: &[(
+            "LOCALAPPDATA",
+            r"Google\Chrome",
+            RiskLevel::Uncertain,
+            "Chrome user profiles & cache",
+        )],
     },
     CustomRule {
         app_tokens: &["mozillafirefox"],
         extra_dirs: &[
-            ("APPDATA", r"Mozilla\Firefox", RiskLevel::Uncertain, "Firefox user profiles"),
-            ("LOCALAPPDATA", r"Mozilla\Firefox", RiskLevel::Safe, "Firefox disk cache"),
+            (
+                "APPDATA",
+                r"Mozilla\Firefox",
+                RiskLevel::Uncertain,
+                "Firefox user profiles",
+            ),
+            (
+                "LOCALAPPDATA",
+                r"Mozilla\Firefox",
+                RiskLevel::Safe,
+                "Firefox disk cache",
+            ),
         ],
     },
     CustomRule {
         app_tokens: &["obsstudio"],
-        extra_dirs: &[
-            ("APPDATA", "obs-studio", RiskLevel::Uncertain, "OBS Studio scenes & configuration"),
-        ],
+        extra_dirs: &[(
+            "APPDATA",
+            "obs-studio",
+            RiskLevel::Uncertain,
+            "OBS Studio scenes & configuration",
+        )],
     },
     CustomRule {
         app_tokens: &["vlcmediaplayer"],
-        extra_dirs: &[
-            ("APPDATA", "vlc", RiskLevel::Safe, "VLC configuration & art cache"),
-        ],
+        extra_dirs: &[(
+            "APPDATA",
+            "vlc",
+            RiskLevel::Safe,
+            "VLC configuration & art cache",
+        )],
     },
 ];
 
@@ -282,6 +403,7 @@ impl LeftoverScanner for CustomRulesScanner {
                         reg_subkey: None,
                         reg_value_name: None,
                         task_name: None,
+                        env_path_entry: None,
                         size_bytes: sz,
                         reason: format!("Custom rule: {reason}"),
                         risk,

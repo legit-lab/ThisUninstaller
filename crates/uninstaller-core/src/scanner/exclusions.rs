@@ -1,9 +1,8 @@
 use crate::inventory::location::is_generic_or_protected_dir;
+use crate::model::RegistryHive;
 use std::path::Path;
 
-/// Registry subtrees excluded during leftover scanning.
-/// Verified directly from `geek.exe` (`0x60c758`–`0x60c998`) to guarantee fast
-/// millisecond registry scans and prevent OS corruption.
+/// Generic discovery skips OS-managed trees. Dedicated scanners handle individual registrations.
 pub const EXCLUDED_REGISTRY_PREFIXES: &[&str] = &[
     r"software\microsoft\windows\currentversion\sidebyside",
     r"software\microsoft\fusion",
@@ -59,10 +58,12 @@ pub fn is_excluded_registry_subkey(subkey: &str) -> bool {
     let without_wow = norm
         .strip_prefix(r"software\wow6432node\")
         .map(|rest| format!(r"software\{rest}"))
-        .unwrap_or_else(|| norm.clone());
+        .unwrap_or(norm);
 
     EXCLUDED_REGISTRY_PREFIXES.iter().any(|prefix| {
-        without_wow == *prefix || without_wow.starts_with(&format!(r"{prefix}\"))
+        without_wow
+            .strip_prefix(prefix)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('\\'))
     })
 }
 
@@ -77,9 +78,103 @@ pub fn is_safe_fs_deletion_target(path: &Path) -> bool {
     !is_generic_or_protected_dir(path)
 }
 
+fn windows_registration(key: &str) -> Option<&str> {
+    key.strip_prefix(r"software\")
+        .map(|s| s.strip_prefix(r"wow6432node\").unwrap_or(s))?
+        .strip_prefix(r"microsoft\windows\currentversion\")
+}
+
+pub(super) fn is_uninstall_entry(key: &str) -> bool {
+    windows_registration(&key.to_ascii_lowercase())
+        .and_then(|s| s.strip_prefix(r"uninstall\"))
+        .is_some_and(|leaf| !leaf.is_empty() && !leaf.contains(['\\', '\0', '\n', '\r']))
+}
+
+pub(super) fn can_remove_registration(hive: RegistryHive, key: &str, value: Option<&str>) -> bool {
+    if key.split('\\').any(str::is_empty)
+        || key.contains(['\0', '\r', '\n'])
+        || value.is_some_and(|v| v.contains(['\0', '\r', '\n']))
+    {
+        return false;
+    }
+    if !is_excluded_registry_subkey(key) {
+        return true;
+    }
+    if hive == RegistryHive::Hklm && super::msi::is_installer_entry(key, value) {
+        return true;
+    }
+    let lower = key.to_ascii_lowercase();
+    if value.is_some() {
+        return matches!(windows_registration(&lower), Some("run" | "runonce"));
+    }
+    if is_uninstall_entry(key) || super::registry_traces::is_app_path_key(&lower) {
+        return true;
+    }
+    if hive == RegistryHive::Hkcu {
+        return super::uwp::orphan_registration(key);
+    }
+    let Some((parent, leaf)) = lower.rsplit_once('\\') else {
+        return false;
+    };
+    super::tasks_shell::HANDLER_ROOTS
+        .iter()
+        .any(|root| parent.eq_ignore_ascii_case(root))
+        || (parent == r"software\classes\clsid"
+            && leaf.len() == 38
+            && leaf.starts_with('{')
+            && leaf.ends_with('}')
+            && crate::inventory::registry::msi_guid_to_compressed(leaf).is_some())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn protected_registration_exceptions_are_limited_to_specific_leaves() {
+        let h = RegistryHive::Hklm;
+        let base = r"SOFTWARE\Microsoft\Windows\CurrentVersion";
+        let product = "0123456789ABCDEF0123456789ABCDEF";
+        let user = format!(r"{base}\Installer\UserData\S-1-5-18");
+        let component = format!(r"{user}\Components\{product}");
+        assert!(!can_remove_registration(h, &component, None));
+        assert!(can_remove_registration(h, &component, Some(product)));
+        assert!(!can_remove_registration(h, &component, Some("unrelated")));
+        assert!(can_remove_registration(
+            h,
+            &format!(r"{user}\Products\{product}"),
+            None
+        ));
+        assert!(!can_remove_registration(
+            h,
+            &format!(r"{user}\Products"),
+            None
+        ));
+        assert!(can_remove_registration(
+            h,
+            &format!(r"{base}\RunOnce"),
+            Some("App")
+        ));
+        assert!(!can_remove_registration(
+            h,
+            &format!(r"{base}\RunOnce"),
+            None
+        ));
+        assert!(!can_remove_registration(
+            h,
+            &format!(r"{base}\Policies"),
+            Some("App")
+        ));
+        assert!(is_uninstall_entry(
+            r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\App"
+        ));
+        assert!(!is_uninstall_entry(&format!(r"{base}\Uninstall\")));
+        assert!(!can_remove_registration(
+            h,
+            r"Software\Policies\CurrentVersion\Uninstall\App",
+            None
+        ));
+    }
 
     #[test]
     fn blocks_os_critical_registry_subtrees() {

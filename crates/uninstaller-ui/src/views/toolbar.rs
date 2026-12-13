@@ -25,7 +25,9 @@ pub fn render_toolbar(ui: &mut Ui, props: ToolbarProps<'_>, palette: &Palette) -
         ui.spacing_mut().item_spacing = Vec2::new(8.0, 0.0);
 
         // 1. Integrated Trash-Bin U Brand Wordmark (auto-adapts to Dark / Light theme)
-        if let Some((tex, aspect)) = props.brand_wordmark {
+        if ui.available_width() < 750.0 {
+            ui.label(RichText::new("TU").strong().color(palette.text_primary));
+        } else if let Some((tex, aspect)) = props.brand_wordmark {
             let h = 24.0_f32;
             let w = (h * aspect).round();
             let (rect, _) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
@@ -82,7 +84,7 @@ pub fn render_toolbar(ui: &mut Ui, props: ToolbarProps<'_>, palette: &Palette) -
             });
 
         // 3. Modern Search Box with vector icon + Ctrl+F keycap
-        let right_controls_w = if props.is_elevated { 172.0 } else { 226.0 };
+        let right_controls_w = if props.is_elevated { 204.0 } else { 258.0 };
         let search_w = (ui.available_width() - right_controls_w).clamp(120.0, 260.0);
         egui::Frame::new()
             .fill(palette.bg_canvas)
@@ -196,6 +198,75 @@ pub fn render_toolbar(ui: &mut Ui, props: ToolbarProps<'_>, palette: &Palette) -
                 icons::paint_monitor_icon,
             ) {
                 actions.push(UiAction::MonitorInstall);
+            }
+
+            // Target picker
+            {
+                let popup_id = ui.make_persistent_id("target_picker_popup");
+                let (rect, resp) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::click());
+                let is_open = ui.memory(|m| m.is_popup_open(popup_id));
+                let hovered = resp.hovered() || is_open;
+                if hovered {
+                    ui.painter()
+                        .rect_filled(rect, CornerRadius::same(5), palette.bg_elevated);
+                    ui.painter().rect_stroke(
+                        rect,
+                        CornerRadius::same(5),
+                        Stroke::new(1.0_f32, palette.border_hairline),
+                        egui::StrokeKind::Inside,
+                    );
+                }
+                let color = if hovered {
+                    palette.text_primary
+                } else {
+                    palette.text_secondary
+                };
+                icons::paint_target_icon(ui.painter(), rect.center(), color);
+                let resp = resp.on_hover_text(tr(
+                    "Select or drop an application, shortcut or folder",
+                    "Hedef seçerek kaldır · Uygulama, kısayol veya klasör bırakın",
+                ));
+                if resp.clicked() {
+                    ui.memory_mut(|m| m.toggle_popup(popup_id));
+                }
+                egui::popup_below_widget(
+                    ui,
+                    popup_id,
+                    &resp,
+                    egui::PopupCloseBehavior::CloseOnClickOutside,
+                    |ui| {
+                        ui.set_min_width(228.0);
+                        if ui
+                            .button(tr(
+                                "Select App / Shortcut (.exe, .lnk)...",
+                                "Uygulama / Kısayol seç (.exe, .lnk)...",
+                            ))
+                            .clicked()
+                        {
+                            actions.push(UiAction::PickTargetFile);
+                            ui.memory_mut(|m| m.close_popup());
+                        }
+                        if ui
+                            .button(tr(
+                                "Select Application Folder...",
+                                "Uygulama klasörü seç...",
+                            ))
+                            .clicked()
+                        {
+                            actions.push(UiAction::PickTargetFolder);
+                            ui.memory_mut(|m| m.close_popup());
+                        }
+                        ui.separator();
+                        ui.label(
+                            RichText::new(tr(
+                                "You can also drop a target on the window.",
+                                "Hedefi pencereye de bırakabilirsiniz.",
+                            ))
+                            .size(10.5)
+                            .color(palette.text_muted),
+                        );
+                    },
+                );
             }
 
             if icon_button(

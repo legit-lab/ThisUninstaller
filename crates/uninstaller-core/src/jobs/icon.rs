@@ -13,7 +13,7 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, GetIconInfo, HICON, ICONINFO};
 
-/// Multi-stage icon resolver modeled on `CFindIconJob::FindIcon` & `MetroAppIcon::findLogoFile`:
+/// Resolves application icons in the following order.
 /// 1. UWP/Store PNG logo (resolves `.scale-*` / `.targetsize-*` asset variants)
 /// 2. `DisplayIcon` (`path,index` or direct `.ico`/`.png`)
 /// 3. Executable extracted from `UninstallString`
@@ -247,7 +247,7 @@ fn extract_from_start_menu_shortcut(app: &AppEntry) -> Option<IconRgba> {
     None
 }
 
-fn pick_main_executable(dir: &Path) -> Option<PathBuf> {
+pub(crate) fn pick_main_executable(dir: &Path) -> Option<PathBuf> {
     if let Some(exe) = pick_exe_in_dir(dir) {
         return Some(exe);
     }

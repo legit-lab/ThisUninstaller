@@ -10,6 +10,7 @@ pub mod process;
 pub mod scanner;
 pub mod shell;
 pub mod updater;
+mod winrt;
 
 pub use adjudicator::jev::{JevAdjudicator, JevConfig};
 pub use adjudicator::{DeterministicAdjudicator, LeftoverAdjudicator};
@@ -19,6 +20,7 @@ pub use backup::{
 pub use cache::InventoryCache;
 pub use error::{CoreError, CoreResult};
 pub use inventory::pkgmgr::{annotate_package_managers, uninstall_via_pkg_manager};
+pub use inventory::resolve_target;
 pub use inventory::watcher::spawn_registry_watcher;
 pub use jobs::{spawn_enrichment, EnrichmentEvent};
 pub use model::{
@@ -32,12 +34,12 @@ pub use monitor::{
 pub use process::tracker::{find_blocking_processes, terminate_processes, BlockingProcess};
 pub use process::{run_modifier, run_uninstaller};
 pub use scanner::{
-    delete_leftovers_cancellable, delete_selected_leftovers, delete_selected_leftovers_with_backup, remove_uninstall_entry_only,
-    scan_leftovers, ScanProgress,
+    delete_leftovers_cancellable, delete_selected_leftovers, delete_selected_leftovers_with_backup,
+    remove_uninstall_entry_only, scan_leftovers, ScanProgress,
 };
 pub use shell::{
     export_html, is_elevated, jump_to_registry, open_in_explorer, open_url, pick_installer_file,
-    relaunch_elevated, SingleInstanceGuard,
+    pick_target_file, pick_target_folder, relaunch_elevated, SingleInstanceGuard,
 };
 pub use updater::{
     check_for_updates, cleanup_previous_update_backup, detect_distribution_channel,
