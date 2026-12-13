@@ -586,8 +586,7 @@ mod tests {
 
     #[test]
     fn standalone_target_does_not_claim_siblings_or_same_named_application_data() {
-        let dir = std::env::temp_dir().join(format!("tu-standalone-{}", std::process::id()));
-        std::fs::create_dir(&dir).unwrap();
+        let dir = crate::create_test_dir("standalone");
         let exe = dir.join("Discord.exe");
         let keep = dir.join("keep.txt");
         std::fs::write(&exe, b"MZ").unwrap();
@@ -614,8 +613,7 @@ mod tests {
 
     #[test]
     fn script_folder_is_review_only_and_does_not_require_an_exe() {
-        let dir = std::env::temp_dir().join(format!("tu-script-{}", std::process::id()));
-        std::fs::create_dir(&dir).unwrap();
+        let dir = crate::create_test_dir("script");
         assert!(resolve_target(&dir, std::iter::empty()).is_err());
         let script = dir.join("launch.ps1");
         std::fs::write(&script, b"fixture").unwrap();
@@ -636,8 +634,7 @@ mod tests {
 
     #[test]
     fn explicit_folder_reuses_unique_owner_and_rejects_ambiguous_targets() {
-        let dir = std::env::temp_dir().join(format!("tu-owner-{}", std::process::id()));
-        std::fs::create_dir(&dir).unwrap();
+        let dir = crate::create_test_dir("owner");
         let exe = dir.join("Example.exe");
         std::fs::write(&exe, b"MZ").unwrap();
         let mut app = resolve_target(&dir, std::iter::empty()).unwrap();

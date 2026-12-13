@@ -717,11 +717,9 @@ mod cleanup_tests {
     #[test]
     fn locked_file_fallback_submits_children_first_to_a_fake_queue() {
         use std::os::windows::fs::OpenOptionsExt;
-        let root =
-            std::env::temp_dir().join(format!("thisuninstaller-locked-{}", std::process::id()));
+        let root = crate::create_test_dir("locked");
         let sub = root.join("bin");
         let file = sub.join("fixture.txt");
-        std::fs::create_dir(&root).unwrap();
         std::fs::create_dir(&sub).unwrap();
         std::fs::write(&file, b"fixture").unwrap();
         let lock = std::fs::OpenOptions::new()
@@ -744,11 +742,9 @@ mod cleanup_tests {
 
     #[test]
     fn reboot_plan_validates_targets_and_orders_children_before_parents() {
-        let root =
-            std::env::temp_dir().join(format!("thisuninstaller-plan-{}", std::process::id()));
+        let root = crate::create_test_dir("plan");
         let sub = root.join("bin");
         let file = sub.join("fixture.txt");
-        std::fs::create_dir(&root).unwrap();
         std::fs::create_dir(&sub).unwrap();
         std::fs::write(&file, b"test").unwrap();
         let cancel = AtomicBool::new(false);
@@ -869,8 +865,7 @@ mod cleanup_tests {
 
     #[test]
     fn cancellation_leaves_pending_file_and_retry_removes_it() {
-        let dir = std::env::temp_dir().join(format!("thisuninstaller-test-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::create_test_dir("test");
         let path = dir.join("sample.txt");
         std::fs::write(&path, b"fixture").unwrap();
         let item = LeftoverItem {

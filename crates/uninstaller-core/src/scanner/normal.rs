@@ -519,8 +519,7 @@ fn icon_executable_name(app: &AppEntry) -> Option<String> {
 #[test]
 fn profile_scan_only_suggests_exact_private_folders_for_review() {
     use std::sync::atomic::AtomicBool;
-    let root = std::env::temp_dir().join(format!("thisuninstaller-profile-{}", std::process::id()));
-    std::fs::create_dir(&root).unwrap();
+    let root = crate::create_test_dir("profile");
     for leaf in [
         ".chatty",
         ".chatty2",

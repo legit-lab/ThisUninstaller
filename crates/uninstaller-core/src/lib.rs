@@ -12,6 +12,18 @@ pub mod shell;
 pub mod updater;
 mod winrt;
 
+// Windows runners can supply an 8.3 alias in TEMP. Exercise cleanup with a long
+// drive path, keeping the production checks for aliases and redirection intact.
+#[cfg(test)]
+fn create_test_dir(label: &str) -> std::path::PathBuf {
+    let temp = std::env::temp_dir().canonicalize().unwrap();
+    let path = temp.to_str().unwrap();
+    let root = std::path::Path::new(path.strip_prefix(r"\\?\").unwrap_or(path));
+    let dir = root.join(format!("thisuninstaller-{label}-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    dir
+}
+
 pub use adjudicator::jev::{JevAdjudicator, JevConfig};
 pub use adjudicator::{DeterministicAdjudicator, LeftoverAdjudicator};
 pub use backup::{
